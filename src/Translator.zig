@@ -250,6 +250,7 @@ pub const Options = struct {
     keep_macro_literals: bool,
     default_init: bool,
     strict_flex_arrays: StrictFlexArraysLevel,
+    format: bool = true,
 };
 
 pub fn translate(options: Options) mem.Allocator.Error![]u8 {
@@ -304,29 +305,27 @@ pub fn translate(options: Options) mem.Allocator.Error![]u8 {
 
     try translator.global_scope.processContainerMemberFns();
 
+    const header = if (options.module_libs)
+        \\const __root = @This();
+        \\pub const __builtin = @import("c_builtins");
+        \\pub const __helpers = @import("helpers");
+        \\
+        \\
+    else
+        \\const __root = @This();
+        \\pub const __builtin = @import("c_builtins.zig");
+        \\pub const __helpers = @import("helpers.zig");
+        \\
+        \\
+    ;
+
+    if (!options.format) {
+        return ast.renderDirect(gpa, header, translator.global_scope.nodes.items);
+    }
+
     var allocating: std.Io.Writer.Allocating = .init(gpa);
     defer allocating.deinit();
-
-    allocating.writer.writeAll(
-        \\const __root = @This();
-        \\
-    ) catch return error.OutOfMemory;
-
-    if (options.module_libs) {
-        allocating.writer.writeAll(
-            \\pub const __builtin = @import("c_builtins");
-            \\pub const __helpers = @import("helpers");
-            \\
-            \\
-        ) catch return error.OutOfMemory;
-    } else {
-        allocating.writer.writeAll(
-            \\pub const __builtin = @import("c_builtins.zig");
-            \\pub const __helpers = @import("helpers.zig");
-            \\
-            \\
-        ) catch return error.OutOfMemory;
-    }
+    allocating.writer.writeAll(header) catch return error.OutOfMemory;
 
     var zig_ast = try ast.render(gpa, translator.global_scope.nodes.items);
     defer {

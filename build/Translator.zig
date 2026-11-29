@@ -71,6 +71,8 @@ pub const Options = struct {
     keep_macro_literals: ?bool = null,
     /// Should struct fields be default initalized.
     default_init: ?bool = null,
+    /// Should generated Zig source be run through the auto-formatter (defaults to false for build steps).
+    format: ?bool = null,
     /// Control when to treat a trailing array as a flexible array member (default: 2).
     /// 0: any trailing array, 1: size [0]/[1]/[], 2: size [0]/[] (default), 3: [] only.
     strict_flex_arrays: ?enum { @"0", @"1", @"2", @"3" } = null,
@@ -145,6 +147,7 @@ pub fn initInner(
     addFlag(run, "func-bodies", options.func_bodies);
     addFlag(run, "keep-macro-literals", options.keep_macro_literals);
     addFlag(run, "default-init", options.default_init);
+    addFlag(run, "format", options.format orelse false);
 
     if (options.strict_flex_arrays) |level| {
         run.addArg(b.fmt("-fstrict-flex-arrays={d}", .{@backingInt(level)}));

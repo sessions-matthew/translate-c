@@ -828,6 +828,27 @@ pub const Payload = struct {
     };
 };
 
+/// Renders `nodes` directly into Zig source text prefixed with `prefix` without
+/// constructing a `std.zig.Ast` or running the auto-formatter.
+pub fn renderDirect(gpa: Allocator, prefix: []const u8, nodes: []const Node) Allocator.Error![]u8 {
+    var ctx: Context = .{
+        .gpa = gpa,
+        .build_ast = false,
+    };
+    errdefer ctx.buf.deinit(gpa);
+
+    try ctx.buf.ensureTotalCapacity(gpa, prefix.len + nodes.len * 80);
+    ctx.buf.appendSliceAssumeCapacity(prefix);
+
+    for (nodes) |node| {
+        if ((try renderNodeOpt(&ctx, node)) != null) {
+            try ctx.buf.append(gpa, '\n');
+        }
+    }
+
+    return ctx.buf.toOwnedSlice(gpa);
+}
+
 /// Converts the nodes into a Zig Ast.
 /// Caller must free the source slice.
 pub fn render(gpa: Allocator, nodes: []const Node) !std.zig.Ast {
@@ -893,6 +914,7 @@ const TokenTag = std.zig.Token.Tag;
 
 const Context = struct {
     gpa: Allocator,
+    build_ast: bool = true,
     buf: std.ArrayList(u8) = .empty,
     nodes: std.zig.Ast.NodeList = .empty,
     extra_data: std.ArrayList(u32) = .empty,
@@ -902,16 +924,30 @@ const Context = struct {
         const start_index = c.buf.items.len;
         try c.buf.print(c.gpa, format ++ " ", args);
 
-        try c.tokens.append(c.gpa, .{
-            .tag = tag,
-            .start = @intCast(start_index),
-        });
-
-        return @intCast(c.tokens.len - 1);
+        if (c.build_ast) {
+            try c.tokens.append(c.gpa, .{
+                .tag = tag,
+                .start = @intCast(start_index),
+            });
+            return @intCast(c.tokens.len - 1);
+        }
+        return 0;
     }
 
     fn addToken(c: *Context, tag: TokenTag, bytes: []const u8) Allocator.Error!TokenIndex {
-        return c.addTokenFmt(tag, "{s}", .{bytes});
+        const start_index = c.buf.items.len;
+        try c.buf.ensureUnusedCapacity(c.gpa, bytes.len + 1);
+        c.buf.appendSliceAssumeCapacity(bytes);
+        c.buf.appendAssumeCapacity(' ');
+
+        if (c.build_ast) {
+            try c.tokens.append(c.gpa, .{
+                .tag = tag,
+                .start = @intCast(start_index),
+            });
+            return @intCast(c.tokens.len - 1);
+        }
+        return 0;
     }
 
     fn addIdentifier(c: *Context, bytes: []const u8) Allocator.Error!TokenIndex {
@@ -921,6 +957,7 @@ const Context = struct {
     }
 
     fn listToSpan(c: *Context, list: []const NodeIndex) Allocator.Error!NodeSubRange {
+        if (!c.build_ast) return .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) };
         try c.extra_data.appendSlice(c.gpa, @ptrCast(list));
         return .{
             .start = @fromBackingInt(@intCast(c.extra_data.items.len - list.len)),
@@ -929,12 +966,14 @@ const Context = struct {
     }
 
     fn addNode(c: *Context, elem: std.zig.Ast.Node) Allocator.Error!NodeIndex {
+        if (!c.build_ast) return @fromBackingInt(0);
         const result: NodeIndex = @fromBackingInt(@intCast(c.nodes.len));
         try c.nodes.append(c.gpa, elem);
         return result;
     }
 
     fn addExtra(c: *Context, extra: anytype) Allocator.Error!std.zig.Ast.ExtraIndex {
+        if (!c.build_ast) return @fromBackingInt(0);
         const field_names = comptime std.meta.fieldNames(@TypeOf(extra));
         const field_types = comptime std.meta.fieldTypes(@TypeOf(extra));
         try c.extra_data.ensureUnusedCapacity(c.gpa, field_names.len);
@@ -1680,7 +1719,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
         .@"or" => return renderBinOpGrouped(c, node, .bool_or, .keyword_or, "or"),
         .less_than => return renderBinOpGrouped(c, node, .less_than, .angle_bracket_left, "<"),
         .less_than_equal => return renderBinOpGrouped(c, node, .less_or_equal, .angle_bracket_left_equal, "<="),
-        .greater_than => return renderBinOpGrouped(c, node, .greater_than, .angle_bracket_right, ">="),
+        .greater_than => return renderBinOpGrouped(c, node, .greater_than, .angle_bracket_right, ">"),
         .greater_than_equal => return renderBinOpGrouped(c, node, .greater_or_equal, .angle_bracket_right_equal, ">="),
         .equal => return renderBinOpGrouped(c, node, .equal_equal, .equal_equal, "=="),
         .not_equal => return renderBinOpGrouped(c, node, .bang_equal, .bang_equal, "!="),
@@ -1739,15 +1778,16 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
 
             var stmts: std.ArrayList(NodeIndex) = .empty;
             defer stmts.deinit(c.gpa);
+            if (c.build_ast) try stmts.ensureUnusedCapacity(c.gpa, payload.stmts.len);
             for (payload.stmts) |stmt| {
                 const res = (try renderNodeOpt(c, stmt)) orelse continue;
                 try addSemicolonIfNeeded(c, stmt);
-                try stmts.append(c.gpa, res);
+                if (c.build_ast) stmts.appendAssumeCapacity(res);
             }
             const span = try c.listToSpan(stmts.items);
             _ = try c.addToken(.r_brace, "}");
 
-            const semicolon = c.tokens.items(.tag)[c.tokens.len - 2] == .semicolon;
+            const semicolon = if (c.build_ast) c.tokens.items(.tag)[c.tokens.len - 2] == .semicolon else false;
             return c.addNode(.{
                 .tag = if (semicolon) .block_semicolon else .block,
                 .main_token = l_brace,
@@ -1880,10 +1920,11 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             _ = try c.addToken(.r_paren, ")");
 
             _ = try c.addToken(.l_brace, "{");
-            var cases = try c.gpa.alloc(NodeIndex, payload.cases.len);
-            defer c.gpa.free(cases);
+            const cases: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, payload.cases.len) else &.{};
+            defer if (c.build_ast) c.gpa.free(cases);
             for (payload.cases, 0..) |case, i| {
-                cases[i] = try renderNode(c, case);
+                const rendered_case = try renderNode(c, case);
+                if (c.build_ast) cases[i] = rendered_case;
                 _ = try c.addToken(.comma, ",");
             }
             const span = try c.listToSpan(cases);
@@ -1913,20 +1954,20 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
         },
         .switch_prong => {
             const payload = node.castTag(.switch_prong).?.data;
-            var items = try c.gpa.alloc(NodeIndex, payload.cases.len);
-            defer c.gpa.free(items);
+            const items: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, payload.cases.len) else &.{};
+            defer if (c.build_ast) c.gpa.free(items);
 
             for (payload.cases, 0..) |item, i| {
                 if (i != 0) _ = try c.addToken(.comma, ",");
-                items[i] = try renderNode(c, item);
+                const rendered_item = try renderNode(c, item);
+                if (c.build_ast) items[i] = rendered_item;
             }
-            _ = try c.addToken(.r_brace, "}");
-            if (items.len < 2) {
+            if (payload.cases.len < 2) {
                 return c.addNode(.{
                     .tag = .switch_case_one,
                     .main_token = try c.addToken(.equal_angle_bracket_right, "=>"),
                     .data = .{ .opt_node_and_node = .{
-                        if (payload.cases.len == 1) items[0].toOptional() else .none,
+                        if (c.build_ast and payload.cases.len == 1) items[0].toOptional() else .none,
                         try renderNode(c, payload.cond),
                     } },
                 });
@@ -2046,12 +2087,13 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             const payload = node.castTag(.tuple).?.data;
             _ = try c.addToken(.period, ".");
             const l_brace = try c.addToken(.l_brace, "{");
-            var inits = try c.gpa.alloc(NodeIndex, payload.len);
-            defer c.gpa.free(inits);
+            const inits: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, payload.len) else &.{};
+            defer if (c.build_ast) c.gpa.free(inits);
 
             for (payload, 0..) |init, i| {
                 if (i != 0) _ = try c.addToken(.comma, ",");
-                inits[i] = try renderNode(c, init);
+                const rendered_init = try renderNode(c, init);
+                if (c.build_ast) inits[i] = rendered_init;
             }
             _ = try c.addToken(.r_brace, "}");
             if (payload.len < 3) {
@@ -2059,8 +2101,8 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                     .tag = .array_init_dot_two,
                     .main_token = l_brace,
                     .data = .{ .opt_node_and_opt_node = .{
-                        if (inits.len >= 1) inits[0].toOptional() else .none,
-                        if (inits.len >= 2) inits[1].toOptional() else .none,
+                        if (c.build_ast and inits.len >= 1) inits[0].toOptional() else .none,
+                        if (c.build_ast and inits.len >= 2) inits[1].toOptional() else .none,
                     } },
                 });
             } else {
@@ -2075,14 +2117,15 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             const payload = node.castTag(.container_init_dot).?.data;
             _ = try c.addToken(.period, ".");
             const l_brace = try c.addToken(.l_brace, "{");
-            var inits = try c.gpa.alloc(NodeIndex, payload.len);
-            defer c.gpa.free(inits);
+            const inits: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, payload.len) else &.{};
+            defer if (c.build_ast) c.gpa.free(inits);
 
             for (payload, 0..) |init, i| {
                 _ = try c.addToken(.period, ".");
                 _ = try c.addIdentifier(init.name);
                 _ = try c.addToken(.equal, "=");
-                inits[i] = try renderNode(c, init.value);
+                const rendered_init = try renderNode(c, init.value);
+                if (c.build_ast) inits[i] = rendered_init;
                 _ = try c.addToken(.comma, ",");
             }
             _ = try c.addToken(.r_brace, "}");
@@ -2092,8 +2135,8 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                     .tag = .struct_init_dot_two_comma,
                     .main_token = l_brace,
                     .data = .{ .opt_node_and_opt_node = .{
-                        if (inits.len >= 1) inits[0].toOptional() else .none,
-                        if (inits.len >= 2) inits[1].toOptional() else .none,
+                        if (c.build_ast and inits.len >= 1) inits[0].toOptional() else .none,
+                        if (c.build_ast and inits.len >= 2) inits[1].toOptional() else .none,
                     } },
                 });
             } else {
@@ -2109,19 +2152,20 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             const lhs = try renderNode(c, payload.lhs);
 
             const l_brace = try c.addToken(.l_brace, "{");
-            var inits = try c.gpa.alloc(NodeIndex, payload.inits.len);
-            defer c.gpa.free(inits);
+            const inits: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, payload.inits.len) else &.{};
+            defer if (c.build_ast) c.gpa.free(inits);
 
             for (payload.inits, 0..) |init, i| {
                 _ = try c.addToken(.period, ".");
                 _ = try c.addIdentifier(init.name);
                 _ = try c.addToken(.equal, "=");
-                inits[i] = try renderNode(c, init.value);
+                const rendered_init = try renderNode(c, init.value);
+                if (c.build_ast) inits[i] = rendered_init;
                 _ = try c.addToken(.comma, ",");
             }
             _ = try c.addToken(.r_brace, "}");
 
-            switch (inits.len) {
+            switch (payload.inits.len) {
                 0 => return c.addNode(.{
                     .tag = .struct_init_one,
                     .main_token = l_brace,
@@ -2133,7 +2177,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                     .tag = .struct_init_one_comma,
                     .main_token = l_brace,
                     .data = .{ .node_and_opt_node = .{
-                        lhs, inits[0].toOptional(),
+                        lhs, if (c.build_ast) inits[0].toOptional() else .none,
                     } },
                 }),
                 else => return c.addNode(.{
@@ -2231,8 +2275,8 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
 
     const num_decls = payload.decls.len;
     const total_members = payload.fields.len + num_decls;
-    const members = try c.gpa.alloc(NodeIndex, total_members);
-    defer c.gpa.free(members);
+    const members: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, total_members) else &.{};
+    defer if (c.build_ast) c.gpa.free(members);
 
     for (payload.fields, 0..) |field, i| {
         const name_tok = try c.addTokenFmt(.identifier, "{f}", .{std.zig.fmtIdFlags(field.name, .{ .allow_primitive = true })});
@@ -2256,48 +2300,51 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
             break :blk try renderNode(c, value);
         } else null;
 
-        if (align_expr_opt) |align_expr| {
-            if (value_expr_opt) |value_expr| {
-                members[i] = try c.addNode(.{
-                    .tag = .container_field,
-                    .main_token = name_tok,
-                    .data = .{ .node_and_extra = .{
-                        type_expr,
-                        try c.addExtra(std.zig.Ast.Node.ContainerField{
-                            .align_expr = align_expr,
-                            .value_expr = value_expr,
-                        }),
-                    } },
-                });
+        if (c.build_ast) {
+            if (align_expr_opt) |align_expr| {
+                if (value_expr_opt) |value_expr| {
+                    members[i] = try c.addNode(.{
+                        .tag = .container_field,
+                        .main_token = name_tok,
+                        .data = .{ .node_and_extra = .{
+                            type_expr,
+                            try c.addExtra(std.zig.Ast.Node.ContainerField{
+                                .align_expr = align_expr,
+                                .value_expr = value_expr,
+                            }),
+                        } },
+                    });
+                } else {
+                    members[i] = try c.addNode(.{
+                        .tag = .container_field_align,
+                        .main_token = name_tok,
+                        .data = .{ .node_and_node = .{
+                            type_expr,
+                            align_expr,
+                        } },
+                    });
+                }
             } else {
                 members[i] = try c.addNode(.{
-                    .tag = .container_field_align,
+                    .tag = .container_field_init,
                     .main_token = name_tok,
-                    .data = .{ .node_and_node = .{
+                    .data = .{ .node_and_opt_node = .{
                         type_expr,
-                        align_expr,
+                        .fromOptional(value_expr_opt),
                     } },
                 });
             }
-        } else {
-            members[i] = try c.addNode(.{
-                .tag = .container_field_init,
-                .main_token = name_tok,
-                .data = .{ .node_and_opt_node = .{
-                    type_expr,
-                    .fromOptional(value_expr_opt),
-                } },
-            });
         }
         _ = try c.addToken(.comma, ",");
     }
-    for (members[payload.fields.len..], payload.decls) |*member, decl| {
-        member.* = try renderNode(c, decl);
+    for (payload.decls, 0..) |decl, i| {
+        const rendered_decl = try renderNode(c, decl);
+        if (c.build_ast) members[payload.fields.len + i] = rendered_decl;
     }
-    const trailing = switch (c.tokens.items(.tag)[c.tokens.len - 1]) {
+    const trailing = if (c.build_ast) switch (c.tokens.items(.tag)[c.tokens.len - 1]) {
         .comma, .semicolon => true,
         else => false,
-    };
+    } else false;
     _ = try c.addToken(.r_brace, "}");
 
     if (total_members == 0) {
@@ -2339,11 +2386,12 @@ fn renderFieldAccess(c: *Context, lhs: NodeIndex, field_name: []const u8) !NodeI
 
 fn renderArrayInit(c: *Context, lhs: NodeIndex, inits: []const Node) !NodeIndex {
     const l_brace = try c.addToken(.l_brace, "{");
-    var rendered = try c.gpa.alloc(NodeIndex, inits.len);
-    defer c.gpa.free(rendered);
+    const rendered: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, inits.len) else &.{};
+    defer if (c.build_ast) c.gpa.free(rendered);
 
     for (inits, 0..) |init, i| {
-        rendered[i] = try renderNode(c, init);
+        const rendered_init = try renderNode(c, init);
+        if (c.build_ast) rendered[i] = rendered_init;
         _ = try c.addToken(.comma, ",");
     }
     _ = try c.addToken(.r_brace, "}");
@@ -2359,7 +2407,7 @@ fn renderArrayInit(c: *Context, lhs: NodeIndex, inits: []const Node) !NodeIndex 
             .tag = .array_init_one_comma,
             .main_token = l_brace,
             .data = .{ .node_and_node = .{
-                lhs, rendered[0],
+                lhs, if (c.build_ast) rendered[0] else @fromBackingInt(0),
             } },
         }),
         else => return c.addNode(.{
@@ -2424,7 +2472,10 @@ fn renderNullSentinelArrayType(c: *Context, len: u64, elem_type: Node) !NodeInde
 fn addSemicolonIfNeeded(c: *Context, node: Node) !void {
     switch (node.tag()) {
         .warning => unreachable,
-        .static_assert, .var_decl, .var_simple, .arg_redecl, .alias, .block, .empty_block, .block_single, .@"switch", .wrapped_local => {},
+        .static_assert, .var_decl, .var_simple, .pub_var_simple, .enum_constant, .arg_redecl, .alias, .block, .empty_block, .block_single, .@"switch", .wrapped_local => {},
+        .fail_decl => if (c.build_ast) {
+            _ = try c.addToken(.semicolon, ";");
+        },
         .while_true => {
             const payload = node.castTag(.while_true).?.data;
             return addSemicolonIfNotBlock(c, payload);
@@ -2710,12 +2761,13 @@ fn renderCall(c: *Context, lhs: NodeIndex, args: []const Node) !NodeIndex {
             } },
         }),
         else => blk: {
-            var rendered = try c.gpa.alloc(NodeIndex, args.len);
-            defer c.gpa.free(rendered);
+            const rendered: []NodeIndex = if (c.build_ast) try c.gpa.alloc(NodeIndex, args.len) else &.{};
+            defer if (c.build_ast) c.gpa.free(rendered);
 
             for (args, 0..) |arg, i| {
                 if (i != 0) _ = try c.addToken(.comma, ",");
-                rendered[i] = try renderNode(c, arg);
+                const rendered_arg = try renderNode(c, arg);
+                if (c.build_ast) rendered[i] = rendered_arg;
             }
             const span = try c.listToSpan(rendered);
             break :blk try c.addNode(.{
@@ -3095,7 +3147,7 @@ fn renderParams(c: *Context, params: []Payload.Param, is_var_args: bool) !std.Ar
     _ = try c.addToken(.l_paren, "(");
     var rendered: std.ArrayList(NodeIndex) = .empty;
     errdefer rendered.deinit(c.gpa);
-    try rendered.ensureUnusedCapacity(c.gpa, @max(params.len, 1));
+    if (c.build_ast) try rendered.ensureUnusedCapacity(c.gpa, @max(params.len, 1));
 
     for (params, 0..) |param, i| {
         if (i != 0) _ = try c.addToken(.comma, ",");
@@ -3108,7 +3160,8 @@ fn renderParams(c: *Context, params: []Payload.Param, is_var_args: bool) !std.Ar
             _ = try c.addToken(.keyword_anytype, "anytype");
             continue;
         }
-        rendered.appendAssumeCapacity(try renderNode(c, param.type));
+        const rendered_param = try renderNode(c, param.type);
+        if (c.build_ast) rendered.appendAssumeCapacity(rendered_param);
     }
     if (is_var_args) {
         if (params.len != 0) _ = try c.addToken(.comma, ",");
@@ -3117,4 +3170,66 @@ fn renderParams(c: *Context, params: []Payload.Param, is_var_args: bool) !std.Ar
     _ = try c.addToken(.r_paren, ")");
 
     return rendered;
+}
+
+test "renderDirect raw emission" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ident_x = try Node.Tag.identifier.create(arena, "x");
+    const ident_y = try Node.Tag.identifier.create(arena, "y");
+    const gt = try Node.Tag.greater_than.create(arena, .{ .lhs = ident_x, .rhs = ident_y });
+
+    const c0 = try Node.Tag.zero_literal.create(arena, {});
+    const c1 = try Node.Tag.one_literal.create(arena, {});
+    const prong = try Node.Tag.switch_prong.create(arena, .{
+        .cases = try arena.dupe(Node, &.{ c0, c1 }),
+        .cond = gt,
+    });
+    const else_prong = try Node.Tag.switch_else.create(arena, Node.Tag.false_literal.init());
+    const sw = try Node.Tag.@"switch".create(arena, .{
+        .cond = ident_x,
+        .cases = try arena.dupe(Node, &.{ prong, else_prong }),
+    });
+    const fail_local = try Node.Tag.fail_decl.create(arena, .{
+        .local = true,
+        .actual = "bad",
+        .mangled = "unsupported",
+    });
+    const ret = try Node.Tag.@"return".create(arena, sw);
+    const body = try Node.Tag.block.create(arena, .{
+        .label = null,
+        .stmts = try arena.dupe(Node, &.{ fail_local, ret }),
+    });
+    const u32_ty = try Node.Tag.type.create(arena, "u32");
+    const fn_node = try Node.Tag.func.create(arena, .{
+        .is_pub = true,
+        .is_extern = false,
+        .is_export = false,
+        .is_inline = false,
+        .is_var_args = false,
+        .name = "cmpAndSwitch",
+        .linksection_string = null,
+        .explicit_callconv = null,
+        .params = try arena.dupe(Payload.Param, &.{
+            .{ .is_noalias = false, .name = "x", .type = u32_ty },
+            .{ .is_noalias = false, .name = "y", .type = u32_ty },
+        }),
+        .return_type = try Node.Tag.type.create(arena, "bool"),
+        .body = body,
+        .alignment = null,
+    });
+
+    const out = try renderDirect(gpa, "const __root = @This();\n", &.{fn_node});
+    defer gpa.free(out);
+    const sentinel = try gpa.dupeZ(u8, out);
+    defer gpa.free(sentinel);
+
+    var parsed = try std.zig.Ast.parse(gpa, sentinel, .zig);
+    defer parsed.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), parsed.errors.len);
+    try std.testing.expect(std.mem.find(u8, out, ">") != null);
+    try std.testing.expect(std.mem.find(u8, out, ">=") == null);
 }

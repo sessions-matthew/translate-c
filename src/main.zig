@@ -87,6 +87,8 @@ pub const usage =
     \\  -fno-keep-macro-literals    Do not preserve macro names for literals
     \\  -fdefault-init              Default initialize struct fields
     \\  -fno-default-init           (default) Do not default initialize struct fields
+    \\  -fformat                    (default) Format generated Zig source with zig ast formatter
+    \\  -fno-format                 Emit valid unformatted Zig source directly (faster)
     \\  -fstrict-flex-arrays=<n>    Control when to treat a trailing array as a flexible array member (default: 2)
     \\                                0: any trailing array
     \\                                1: size [0]/[1]/[]
@@ -111,6 +113,7 @@ fn translate(
     var func_bodies = true;
     var keep_macro_literals = true;
     var default_init = false;
+    var format = true;
     var strict_flex_arrays: Translator.StrictFlexArraysLevel = .@"2";
     var target_query: std.Target.Query = .{};
     var link_libc = false;
@@ -160,6 +163,10 @@ fn translate(
             default_init = true;
         } else if (mem.eql(u8, arg, "-fno-default-init")) {
             default_init = false;
+        } else if (mem.eql(u8, arg, "-fformat")) {
+            format = true;
+        } else if (mem.eql(u8, arg, "-fno-format")) {
+            format = false;
         } else if (mem.cutPrefix(u8, arg, "-fstrict-flex-arrays=")) |rest| {
             if (rest.len != 1 or rest[0] < '0' or rest[0] > '3') {
                 return d.fatal("-fstrict-flex-arrays= requires a value of '0', '1', '2', or '3'", .{});
@@ -491,6 +498,7 @@ fn translate(
         .keep_macro_literals = keep_macro_literals,
         .default_init = default_init,
         .strict_flex_arrays = strict_flex_arrays,
+        .format = format,
     });
     defer gpa.free(rendered_zig);
 
