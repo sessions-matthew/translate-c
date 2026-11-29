@@ -925,9 +925,9 @@ fn parseCSpecifierQualifierList(mt: *MacroTranslator, scope: *Scope) ParseError!
 
             // Assume that this is only a cast if the next token is ')'
             // e.g. param)identifier
-            if (mt.macro.tokens.len < mt.i + 3 or
-                mt.macro.tokens[mt.i + 1].id != .r_paren or
-                mt.macro.tokens[mt.i + 2].id != .identifier)
+            if (mt.tokens.len < mt.i + 3 or
+                mt.tokens[mt.i + 1].id != .r_paren or
+                mt.tokens[mt.i + 2].id != .identifier)
                 return null;
 
             mt.i += 1;
