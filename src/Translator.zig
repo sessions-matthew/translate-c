@@ -148,6 +148,15 @@ compound_assign_dummy: ?ZigNode = null,
 /// Used to detect self-referential initializers.
 wip_var_inits: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
 
+/// Map of function-like macro names to bitmasks of parameter indices promoted to pointer parameters.
+ptr_promoted_macros: std.StringHashMapUnmanaged(u64) = .empty,
+
+/// State for lowering functions that use `goto`, `&&label`, or `goto *expr`.
+goto_label_ids: ?*const std.StringHashMapUnmanaged(u32) = null,
+goto_pc_name: ?[]const u8 = null,
+goto_loop_label: ?[]const u8 = null,
+goto_hoist_scope: ?*Scope.Block = null,
+
 pub fn getMangle(t: *Translator) u32 {
     t.mangle_count += 1;
     return t.mangle_count;
@@ -285,6 +294,7 @@ pub fn translate(options: Options) mem.Allocator.Error![]u8 {
         translator.typedefs.deinit(gpa);
         translator.global_scope.deinit();
         translator.wip_var_inits.deinit(gpa);
+        translator.ptr_promoted_macros.deinit(gpa);
     }
 
     try translator.prepopulateGlobalNameTable();
@@ -608,6 +618,13 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
             break :init ZigTag.opaque_literal.init();
         }
 
+        if (recordHasBitfields(record_ty)) {
+            if (try t.transBitfieldRecord(scope, base.qt, record_ty, container_kind)) |bf_node| {
+                break :init bf_node;
+            }
+            break :init ZigTag.opaque_literal.init();
+        }
+
         var fields: std.ArrayList(ast.Payload.Container.Field) = .empty;
         defer fields.deinit(t.gpa);
         try fields.ensureUnusedCapacity(t.gpa, record_ty.fields.len);
@@ -848,19 +865,35 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
         param_id += 1;
     }
 
-    t.transCompoundStmtInline(body_stmt, &block_scope) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        error.SelfReferential => unreachable,
-        error.UnsupportedTranslation,
-        error.UnsupportedType,
-        => {
-            proto_payload.data.is_extern = true;
-            proto_payload.data.is_export = false;
-            proto_payload.data.is_inline = false;
-            try t.warn(&t.global_scope.base, fn_decl_loc, "unable to translate function, demoted to extern", .{});
-            return t.addTopLevelDecl(fn_name, proto_node);
-        },
-    };
+    if (hasGotoInStmt(t.tree, function.body.?)) {
+        t.transGotoFnBody(&block_scope, body_stmt, func_ty.return_type) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.SelfReferential => unreachable,
+            error.UnsupportedTranslation,
+            error.UnsupportedType,
+            => {
+                proto_payload.data.is_extern = true;
+                proto_payload.data.is_export = false;
+                proto_payload.data.is_inline = false;
+                try t.warn(&t.global_scope.base, fn_decl_loc, "unable to translate function, demoted to extern", .{});
+                return t.addTopLevelDecl(fn_name, proto_node);
+            },
+        };
+    } else {
+        t.transCompoundStmtInline(body_stmt, &block_scope) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.SelfReferential => unreachable,
+            error.UnsupportedTranslation,
+            error.UnsupportedType,
+            => {
+                proto_payload.data.is_extern = true;
+                proto_payload.data.is_export = false;
+                proto_payload.data.is_inline = false;
+                try t.warn(&t.global_scope.base, fn_decl_loc, "unable to translate function, demoted to extern", .{});
+                return t.addTopLevelDecl(fn_name, proto_node);
+            },
+        };
+    }
 
     try t.global_scope.addMemberFunction(func_ty, proto_payload);
     proto_payload.data.body = try block_scope.complete();
@@ -1597,7 +1630,9 @@ fn typeIsOpaque(t: *Translator, qt: QualType) bool {
         .@"struct", .@"union" => |record_ty| {
             if (record_ty.layout == null) return true;
             for (record_ty.fields) |field| {
-                if (field.bit_width != .null) return true;
+                if (field.bit_width.unpack()) |bw| {
+                    if (bw > 64) return true;
+                }
             }
             return false;
         },
@@ -1692,6 +1727,9 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
             return ZigTag.declaration.init();
         },
         .variable => |variable| {
+            if (t.goto_hoist_scope) |hoist_bs| {
+                return t.transHoistedGotoVarDecl(scope, hoist_bs, variable, stmt);
+            }
             try t.transVarDecl(scope, variable, stmt);
             return ZigTag.declaration.init();
         },
@@ -1699,12 +1737,15 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
         .case_stmt, .default_stmt => {
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO complex switch", .{});
         },
-        .goto_stmt, .computed_goto_stmt, .labeled_stmt => {
-            return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO goto", .{});
+        .goto_stmt => |goto_stmt| return t.transGotoStmt(scope, goto_stmt),
+        .computed_goto_stmt => |computed_goto| return t.transComputedGotoStmt(scope, computed_goto),
+        .labeled_stmt => |labeled| {
+            if (t.goto_label_ids != null) {
+                return t.fail(error.UnsupportedTranslation, labeled.label_tok, "TODO nested goto label", .{});
+            }
+            return t.transStmt(scope, labeled.body);
         },
-        .asm_stmt => {
-            return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO asm stmt", .{});
-        },
+        .asm_stmt => |asm_stmt| return t.transAsmStmt(scope, asm_stmt),
         .codegen_diagnostic => {
             // Could be translated as `if (true) @compileError(...)`, ignore for now.
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO codegen diagnostic", .{});
@@ -1776,6 +1817,8 @@ fn maybeBlockify(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!Zig
         .return_stmt,
         .null_stmt,
         .while_stmt,
+        .goto_stmt,
+        .computed_goto_stmt,
         => return t.transStmt(scope, stmt),
         else => return t.blockify(scope, stmt),
     }
@@ -2178,7 +2221,17 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
         .cast => |cast| return t.maybeTransCastExpr(scope, cast, cast.qt, used, .with_as),
         .decl_ref_expr => |decl_ref| try t.transDeclRefExpr(scope, decl_ref),
         .enumeration_ref => |enum_ref| try t.transDeclRefExpr(scope, enum_ref),
-        .addr_of_expr => |addr_of_expr| try ZigTag.address_of.create(t.arena, try t.transExpr(scope, addr_of_expr.operand, .used)),
+        .addr_of_expr => |addr_of_expr| blk: {
+            if (try t.matchBitfieldMemberTarget(addr_of_expr.operand)) |target| {
+                if (target.field.bit_width == .null) {
+                    const ptr_base = try t.bitfieldPtrBase(scope, target.kind, target.ma.base, null);
+                    const ptr_fn_name = try std.fmt.allocPrint(t.arena, "ptr_{s}", .{target.field_name});
+                    const ptr_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ptr_base, .field_name = ptr_fn_name });
+                    break :blk try ZigTag.call.create(t.arena, .{ .lhs = ptr_access, .args = &.{} });
+                }
+            }
+            break :blk try ZigTag.address_of.create(t.arena, try t.transExpr(scope, addr_of_expr.operand, .used));
+        },
         .deref_expr => |deref_expr| res: {
             if (t.typeWasDemotedToOpaque(qt))
                 return t.fail(error.UnsupportedTranslation, deref_expr.op_tok, "cannot dereference opaque type", .{});
@@ -2363,8 +2416,22 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
         .imag_expr, .real_expr => |un| {
             return t.fail(error.UnsupportedTranslation, un.op_tok, "TODO complex numbers", .{});
         },
-        .addr_of_label => |addr_of_label| {
-            return t.fail(error.UnsupportedTranslation, addr_of_label.label_tok, "TODO computed goto", .{});
+        .addr_of_label => |addr_of_label| blk: {
+            const label_map = t.goto_label_ids orelse
+                return t.fail(error.UnsupportedTranslation, addr_of_label.label_tok, "TODO computed goto", .{});
+            const label_name = t.tree.tokSlice(addr_of_label.label_tok);
+            const id = label_map.get(label_name) orelse
+                return t.fail(error.UnsupportedTranslation, addr_of_label.label_tok, "undeclared goto label '{s}'", .{label_name});
+            const id_node = try t.createNumberNode(id);
+            const ptr_node = try ZigTag.ptr_from_int.create(t.arena, id_node);
+            const anyopaque_ty = try ZigTag.type.create(t.arena, "anyopaque");
+            const opt_ptr_ty = try ZigTag.optional_type.create(t.arena, try ZigTag.single_pointer.create(t.arena, .{
+                .elem_type = anyopaque_ty,
+                .is_const = false,
+                .is_volatile = false,
+                .is_allowzero = false,
+            }));
+            break :blk try ZigTag.as.create(t.arena, .{ .lhs = opt_ptr_ty, .rhs = ptr_node });
         },
 
         .generic_expr => |generic| return t.transExpr(scope, generic.chosen, used),
@@ -2715,12 +2782,25 @@ fn transCastExpr(
         },
         .union_cast => union_cast: {
             const union_type = try t.transType(scope, dest_qt, cast.l_paren);
+            if (t.typeWasDemotedToOpaque(dest_qt)) return error.UnsupportedType;
 
             const operand_qt = cast.operand.qt(t.tree);
             const union_base = dest_qt.base(t.comp);
-            const field = for (union_base.type.@"union".fields) |field| {
-                if (field.qt.eql(operand_qt, t.comp)) break field;
+            const field_index = for (union_base.type.@"union".fields, 0..) |field, idx| {
+                if (field.qt.eql(operand_qt, t.comp)) break idx;
             } else unreachable;
+            if (recordHasBitfields(union_base.type.@"union")) {
+                break :union_cast try t.transBitfieldUnionInit(
+                    scope,
+                    union_type,
+                    union_base.qt,
+                    union_base.type.@"union",
+                    field_index,
+                    cast.operand,
+                    false,
+                );
+            }
+            const field = union_base.type.@"union".fields[field_index];
             const field_name = if (field.name_tok == 0) t.anonymous_record_field_names.get(.{
                 .parent = union_base.qt,
                 .field = field.qt,
@@ -3000,6 +3080,9 @@ fn transCommaExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: ResultU
 
 fn transAssignExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: ResultUsed) !ZigNode {
     if (used == .unused) {
+        if (try t.transBitfieldAssign(scope, bin.lhs, bin.rhs, .unused, ZigTag.undefined_literal.init())) |bf_assign| {
+            return bf_assign;
+        }
         const lhs = try t.transExpr(scope, bin.lhs, .used);
         const rhs = try t.transExprCoercing(scope, bin.rhs, .used);
 
@@ -3020,11 +3103,14 @@ fn transAssignExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: Result
     });
     try block_scope.statements.append(t.gpa, tmp_decl);
 
-    const lhs = try t.transExprCoercing(&block_scope.base, bin.lhs, .used);
     const tmp_ident = try ZigTag.identifier.create(t.arena, tmp);
-
-    const assign = try t.createBinOpNode(.assign, lhs, tmp_ident);
-    try block_scope.statements.append(t.gpa, assign);
+    if (try t.transBitfieldAssign(&block_scope.base, bin.lhs, null, .used, tmp_ident)) |bf_assign| {
+        try block_scope.statements.append(t.gpa, bf_assign);
+    } else {
+        const lhs = try t.transExprCoercing(&block_scope.base, bin.lhs, .used);
+        const assign = try t.createBinOpNode(.assign, lhs, tmp_ident);
+        try block_scope.statements.append(t.gpa, assign);
+    }
 
     const break_node = try ZigTag.break_val.create(t.arena, .{
         .label = block_scope.label,
@@ -3041,6 +3127,9 @@ fn transCompoundAssign(
     assign: Node.Binary,
     used: ResultUsed,
 ) !ZigNode {
+    if (try t.transBitfieldCompoundAssign(scope, assign, used)) |bf_res| {
+        return bf_res;
+    }
     // If the result is unused we can try using the equivalent Zig operator
     // without a block
     if (used == .unused) {
@@ -3149,12 +3238,54 @@ fn transIncDecExpr(
     used: ResultUsed,
 ) !ZigNode {
     const is_wrapping = t.typeHasWrappingOverflow(un.qt);
+    const one_literal = ZigTag.one_literal.init();
+
+    if (try t.matchBitfieldMemberTarget(un.operand)) |target| {
+        if (target.field.bit_width.unpack() != null or isScalarBitfieldAccessible(t, target.field)) {
+            var block_scope = try Scope.Block.init(t, scope, used == .used);
+            defer block_scope.deinit();
+
+            const ref = try block_scope.reserveMangledName("ref");
+            const ptr_expr = try t.bitfieldPtrBase(&block_scope.base, target.kind, target.ma.base, null);
+            const ref_decl = try ZigTag.var_simple.create(t.arena, .{ .name = ref, .init = ptr_expr });
+            try block_scope.statements.append(t.gpa, ref_decl);
+
+            const ref_ident = try ZigTag.identifier.create(t.arena, ref);
+            const getter_name = try std.fmt.allocPrint(t.arena, "get_{s}", .{target.field_name});
+            const getter_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ref_ident, .field_name = getter_name });
+            const cur_call = try ZigTag.call.create(t.arena, .{ .lhs = getter_access, .args = &.{} });
+
+            const tmp = try block_scope.reserveMangledName("tmp");
+            const tmp_decl = try ZigTag.var_simple.create(t.arena, .{ .name = tmp, .init = cur_call });
+            try block_scope.statements.append(t.gpa, tmp_decl);
+
+            const tmp_ident = try ZigTag.identifier.create(t.arena, tmp);
+            const bin_op: ZigTag = switch (kind) {
+                .inc => if (is_wrapping) .add_wrap else .add,
+                .dec => if (is_wrapping) .sub_wrap else .sub,
+            };
+            const next_val = try t.createBinOpNode(bin_op, tmp_ident, one_literal);
+            try block_scope.statements.append(t.gpa, try t.emitBitfieldSetCall(target, ref_ident, next_val));
+
+            if (used == .used) {
+                const ret_val = switch (position) {
+                    .pre => try ZigTag.call.create(t.arena, .{ .lhs = getter_access, .args = &.{} }),
+                    .post => tmp_ident,
+                };
+                try block_scope.statements.append(t.gpa, try ZigTag.break_val.create(t.arena, .{
+                    .label = block_scope.label,
+                    .val = ret_val,
+                }));
+            }
+            return try block_scope.complete();
+        }
+    }
+
     const op: ZigTag = switch (kind) {
         .inc => if (is_wrapping) .add_wrap_assign else .add_assign,
         .dec => if (is_wrapping) .sub_wrap_assign else .sub_assign,
     };
 
-    const one_literal = ZigTag.one_literal.init();
     if (used == .unused) {
         const operand = try t.transExpr(scope, un.operand, .used);
         return try t.createBinOpNode(op, operand, one_literal);
@@ -3288,6 +3419,28 @@ fn transMemberAccess(
         .normal => base_node,
         .ptr => try ZigTag.deref.create(t.arena, base_node),
     };
+    if (recordHasBitfields(record)) {
+        if (field.bit_width.unpack() != null or isScalarBitfieldAccessible(t, field)) {
+            const getter_name = try std.fmt.allocPrint(t.arena, "get_{s}", .{field_name});
+            const getter_access = try ZigTag.field_access.create(t.arena, .{
+                .lhs = lhs,
+                .field_name = getter_name,
+            });
+            return ZigTag.call.create(t.arena, .{ .lhs = getter_access, .args = &.{} });
+        } else {
+            const ptr_fn_name = try std.fmt.allocPrint(t.arena, "ptr_{s}", .{field_name});
+            const ptr_base = try t.bitfieldPtrBase(scope, switch (kind) {
+                .normal => .normal,
+                .ptr => .ptr,
+            }, member_access.base, base_node);
+            const ptr_access = try ZigTag.field_access.create(t.arena, .{
+                .lhs = ptr_base,
+                .field_name = ptr_fn_name,
+            });
+            const ptr_call = try ZigTag.call.create(t.arena, .{ .lhs = ptr_access, .args = &.{} });
+            return ZigTag.deref.create(t.arena, ptr_call);
+        }
+    }
     const field_access = try ZigTag.field_access.create(t.arena, .{
         .lhs = lhs,
         .field_name = field_name,
@@ -3925,8 +4078,20 @@ fn transUnionInit(
     }
 
     const union_type = try t.transType(scope, union_init.union_qt, union_init.l_brace_tok);
+    if (t.typeWasDemotedToOpaque(union_init.union_qt)) return error.UnsupportedType;
 
     const union_base = union_init.union_qt.base(t.comp);
+    if (recordHasBitfields(union_base.type.@"union")) {
+        return try t.transBitfieldUnionInit(
+            scope,
+            union_type,
+            union_base.qt,
+            union_base.type.@"union",
+            union_init.field_index,
+            init_expr,
+            true,
+        );
+    }
     const field = union_base.type.@"union".fields[union_init.field_index];
     const field_name = if (field.name_tok == 0) t.anonymous_record_field_names.get(.{
         .parent = union_base.qt,
@@ -3950,9 +4115,19 @@ fn transStructInit(
 ) TransError!ZigNode {
     assert(used == .used);
     const struct_type = try t.transType(scope, struct_init.container_qt, struct_init.l_brace_tok);
+    if (t.typeWasDemotedToOpaque(struct_init.container_qt)) return error.UnsupportedType;
+    const struct_base = struct_init.container_qt.base(t.comp);
+    if (recordHasBitfields(struct_base.type.@"struct")) {
+        return try t.transBitfieldStructInit(
+            scope,
+            struct_type,
+            struct_base.qt,
+            struct_base.type.@"struct",
+            struct_init.items,
+        );
+    }
     const field_inits = try t.arena.alloc(ast.Payload.ContainerInit.Initializer, struct_init.items.len);
 
-    const struct_base = struct_init.container_qt.base(t.comp);
     for (
         field_inits,
         struct_init.items,
@@ -4206,7 +4381,7 @@ fn createCharLiteralNode(t: *Translator, narrow: bool, val: u32) TransError!ZigN
         try std.fmt.allocPrint(t.arena, "'\\u{{{x}}}'", .{val}));
 }
 
-fn createBinOpNode(
+pub fn createBinOpNode(
     t: *Translator,
     op: ZigTag,
     lhs: ZigNode,
@@ -4335,9 +4510,1222 @@ fn createFlexibleMemberFn(
     });
 }
 
+fn recordHasBitfields(record_ty: Type.Record) bool {
+    for (record_ty.fields) |field| {
+        if (field.bit_width != .null) return true;
+    }
+    return false;
+}
+
+fn isScalarBitfieldAccessible(t: *Translator, field: Type.Record.Field) bool {
+    const base_ty = field.qt.base(t.comp).type;
+    switch (base_ty) {
+        .bool, .int => {},
+        else => return false,
+    }
+    if (field.layout.offset_bits % 8 != 0) return false;
+    return switch (field.layout.size_bits) {
+        8, 16, 32, 64 => true,
+        else => false,
+    };
+}
+
+fn bitfieldIntTypeName(t: *Translator, qt: QualType, width: u32) ![]const u8 {
+    const sign = t.signedness(qt) orelse .unsigned;
+    return std.fmt.allocPrint(t.arena, "{s}{d}", .{ if (sign == .signed) "i" else "u", width });
+}
+
+fn bitfieldFieldName(t: *Translator, base_qt: QualType, record_ty: Type.Record, idx: usize) ![]const u8 {
+    const field = record_ty.fields[idx];
+    if (field.name_tok != 0) return field.name.lookup(t.comp);
+    return t.anonymous_record_field_names.get(.{
+        .parent = base_qt.base(t.comp).qt,
+        .field = field.qt,
+    }) orelse std.fmt.allocPrint(t.arena, "unnamed_{d}", .{idx});
+}
+
+fn transBitfieldRecord(
+    t: *Translator,
+    scope: *Scope,
+    base_qt: QualType,
+    record_ty: Type.Record,
+    container_kind: ZigTag,
+) Error!?ZigNode {
+    const layout = record_ty.layout.?;
+    const is_union = container_kind == .@"union";
+    const is_be = t.comp.target.cpu.arch.endian() == .big;
+
+    // Validate all bitwidths first so we demote cleanly if any > 64 bits
+    for (record_ty.fields) |field| {
+        if (field.bit_width.unpack()) |bw| {
+            if (bw > 64) {
+                try t.opaque_demotes.put(t.gpa, base_qt, {});
+                try t.warn(scope, field.name_tok, "{s} demoted to opaque type - bitfield wider than 64 bits", .{@tagName(container_kind)});
+                return null;
+            }
+        } else if (t.typeWasDemotedToOpaque(field.qt)) {
+            try t.opaque_demotes.put(t.gpa, base_qt, {});
+            try t.warn(scope, field.name_tok, "{s} demoted to opaque type - has opaque field", .{@tagName(container_kind)});
+            return null;
+        }
+    }
+
+    const size_bytes: usize = @intCast(@max(1, std.mem.alignForward(u64, layout.size_bits, 8) / 8));
+    const align_bytes: u32 = @intCast(@max(1, layout.pointer_alignment_bits / 8));
+
+    const u8_ty = try ZigTag.type.create(t.arena, "u8");
+    const backing_array = try ZigTag.array_type.create(t.arena, .{
+        .len = size_bytes,
+        .elem_type = u8_ty,
+    });
+
+    const default_value: ?ZigNode = if (t.default_init)
+        try ZigTag.std_mem_zeroes.create(t.arena, backing_array)
+    else
+        null;
+
+    var fields: [1]ast.Payload.Container.Field = .{.{
+        .name = "_bitfields",
+        .type = backing_array,
+        .alignment = align_bytes,
+        .default_value = default_value,
+    }};
+
+    var decls: std.ArrayList(ZigNode) = .empty;
+    defer decls.deinit(t.gpa);
+
+    var used_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer used_names.deinit(t.gpa);
+    try used_names.put(t.gpa, "_bitfields", {});
+
+    const head_field_alignment = t.headFieldAlignment(record_ty);
+    var unnamed_field_count: u32 = 0;
+
+    for (record_ty.fields, 0..) |field, field_index| {
+        if (field.bit_width.unpack()) |bw| {
+            if (field.name_tok == 0 or bw == 0) continue;
+            const field_name = field.name.lookup(t.comp);
+            const bit_off: u64 = if (is_union) 0 else field.layout.offset_bits;
+            const int_ty_name = try t.bitfieldIntTypeName(field.qt, bw);
+
+            const getter_name = try std.fmt.allocPrint(t.arena, "get_{s}", .{field_name});
+            if (!(try used_names.getOrPut(t.gpa, getter_name)).found_existing) {
+                try decls.append(t.gpa, try t.createBitfieldGetterFn(getter_name, int_ty_name, bit_off, is_be));
+            }
+            const setter_name = try std.fmt.allocPrint(t.arena, "set_{s}", .{field_name});
+            if (!(try used_names.getOrPut(t.gpa, setter_name)).found_existing) {
+                try decls.append(t.gpa, try t.createBitfieldSetterFn(setter_name, int_ty_name, bit_off, is_be));
+            }
+            continue;
+        }
+
+        var field_name = field.name.lookup(t.comp);
+        if (field.name_tok == 0) {
+            field_name = try std.fmt.allocPrint(t.arena, "unnamed_{d}", .{unnamed_field_count});
+            unnamed_field_count += 1;
+            try t.anonymous_record_field_names.put(t.gpa, .{
+                .parent = base_qt,
+                .field = field.qt,
+            }, field_name);
+        }
+
+        const byte_off: u64 = if (is_union) 0 else field.layout.offset_bits / 8;
+        if (isScalarBitfieldAccessible(t, field)) {
+            const bit_off: u64 = if (is_union) 0 else field.layout.offset_bits;
+            const int_ty_name = try t.bitfieldIntTypeName(field.qt, @intCast(field.layout.size_bits));
+            const getter_name = try std.fmt.allocPrint(t.arena, "get_{s}", .{field_name});
+            if (!(try used_names.getOrPut(t.gpa, getter_name)).found_existing) {
+                try decls.append(t.gpa, try t.createBitfieldGetterFn(getter_name, int_ty_name, bit_off, is_be));
+            }
+            const setter_name = try std.fmt.allocPrint(t.arena, "set_{s}", .{field_name});
+            if (!(try used_names.getOrPut(t.gpa, setter_name)).found_existing) {
+                try decls.append(t.gpa, try t.createBitfieldSetterFn(setter_name, int_ty_name, bit_off, is_be));
+            }
+        }
+
+        const field_type = t.transType(scope, field.qt, field.name_tok) catch |err| switch (err) {
+            error.UnsupportedType => continue,
+            else => |e| return e,
+        };
+        const field_align = t.alignmentForField(record_ty, head_field_alignment, field_index);
+        const ptr_fn_name = try std.fmt.allocPrint(t.arena, "ptr_{s}", .{field_name});
+        if (!(try used_names.getOrPut(t.gpa, ptr_fn_name)).found_existing) {
+            try decls.append(t.gpa, try t.createBitfieldPtrFn(ptr_fn_name, field_type, byte_off, field_align));
+        }
+    }
+
+    const container_payload = try t.arena.create(ast.Payload.Container);
+    container_payload.* = .{
+        .base = .{ .tag = .@"struct" },
+        .data = .{
+            .layout = .@"extern",
+            .fields = try t.arena.dupe(ast.Payload.Container.Field, &fields),
+            .decls = try t.arena.dupe(ZigNode, decls.items),
+        },
+    };
+    return ZigNode.initPayload(&container_payload.base);
+}
+
+fn createBitfieldGetterFn(
+    t: *Translator,
+    fn_name: []const u8,
+    int_ty_name: []const u8,
+    bit_offset: u64,
+    is_big_endian: bool,
+) Error!ZigNode {
+    const self_param = try ZigTag.identifier.create(t.arena, "_self");
+    const fn_params = try t.arena.alloc(ast.Payload.Param, 1);
+    fn_params[0] = .{
+        .name = "_self",
+        .type = ZigTag.@"anytype".init(),
+        .is_noalias = false,
+    };
+
+    const int_ty = try ZigTag.type.create(t.arena, int_ty_name);
+    const bf_field = try ZigTag.field_access.create(t.arena, .{
+        .lhs = self_param,
+        .field_name = "_bitfields",
+    });
+    const off_lit = try ZigTag.integer_literal.create(t.arena, try std.fmt.allocPrint(t.arena, "{d}", .{bit_offset}));
+    const be_lit = if (is_big_endian) ZigTag.true_literal.init() else ZigTag.false_literal.init();
+    const call_node = try t.createHelperCallNode(.readBitfield, &.{ int_ty, bf_field, off_lit, be_lit });
+    const ret_stmt = try ZigTag.@"return".create(t.arena, call_node);
+    const body = try ZigTag.block_single.create(t.arena, ret_stmt);
+
+    return ZigTag.func.create(t.arena, .{
+        .is_pub = true,
+        .is_extern = false,
+        .is_export = false,
+        .is_inline = true,
+        .is_var_args = false,
+        .name = fn_name,
+        .linksection_string = null,
+        .explicit_callconv = null,
+        .params = fn_params,
+        .return_type = int_ty,
+        .body = body,
+        .alignment = null,
+    });
+}
+
+fn createBitfieldSetterFn(
+    t: *Translator,
+    fn_name: []const u8,
+    int_ty_name: []const u8,
+    bit_offset: u64,
+    is_big_endian: bool,
+) Error!ZigNode {
+    const int_ty = try ZigTag.type.create(t.arena, int_ty_name);
+    const fn_params = try t.arena.alloc(ast.Payload.Param, 2);
+    fn_params[0] = .{
+        .name = "_self",
+        .type = ZigTag.@"anytype".init(),
+        .is_noalias = false,
+    };
+    fn_params[1] = .{
+        .name = "_val",
+        .type = int_ty,
+        .is_noalias = false,
+    };
+
+    const self_param = try ZigTag.identifier.create(t.arena, "_self");
+    const val_param = try ZigTag.identifier.create(t.arena, "_val");
+    const bf_field = try ZigTag.field_access.create(t.arena, .{
+        .lhs = self_param,
+        .field_name = "_bitfields",
+    });
+    const bf_ptr = try ZigTag.address_of.create(t.arena, bf_field);
+    const off_lit = try ZigTag.integer_literal.create(t.arena, try std.fmt.allocPrint(t.arena, "{d}", .{bit_offset}));
+    const be_lit = if (is_big_endian) ZigTag.true_literal.init() else ZigTag.false_literal.init();
+    const call_node = try t.createHelperCallNode(.writeBitfield, &.{ int_ty, bf_ptr, off_lit, val_param, be_lit });
+    const body = try ZigTag.block_single.create(t.arena, call_node);
+
+    return ZigTag.func.create(t.arena, .{
+        .is_pub = true,
+        .is_extern = false,
+        .is_export = false,
+        .is_inline = true,
+        .is_var_args = false,
+        .name = fn_name,
+        .linksection_string = null,
+        .explicit_callconv = null,
+        .params = fn_params,
+        .return_type = ZigTag.void_type.init(),
+        .body = body,
+        .alignment = null,
+    });
+}
+
+fn createBitfieldPtrFn(
+    t: *Translator,
+    fn_name: []const u8,
+    field_type: ZigNode,
+    byte_offset: u64,
+    field_align: ?u32,
+) Error!ZigNode {
+    const self_param = try ZigTag.identifier.create(t.arena, "_self");
+    const self_type = try ZigTag.typeof.create(t.arena, self_param);
+    const fn_params = try t.arena.alloc(ast.Payload.Param, 1);
+    fn_params[0] = .{
+        .name = "_self",
+        .type = ZigTag.@"anytype".init(),
+        .is_noalias = false,
+    };
+
+    const align_arg = if (field_align) |a|
+        try ZigTag.integer_literal.create(t.arena, try std.fmt.allocPrint(t.arena, "{d}", .{a}))
+    else
+        ZigTag.null_literal.init();
+    const return_type = try t.createHelperCallNode(.OffsetPtrType, &.{ self_type, field_type, align_arg });
+
+    const bf_field = try ZigTag.field_access.create(t.arena, .{
+        .lhs = self_param,
+        .field_name = "_bitfields",
+    });
+    const off_lit = try ZigTag.integer_literal.create(t.arena, try std.fmt.allocPrint(t.arena, "{d}", .{byte_offset}));
+    const elem_access = try ZigTag.array_access.create(t.arena, .{ .lhs = bf_field, .rhs = off_lit });
+    const addr_of = try ZigTag.address_of.create(t.arena, elem_access);
+    const aligned = try ZigTag.align_cast.create(t.arena, addr_of);
+    const casted = try ZigTag.ptr_cast.create(t.arena, aligned);
+    const ret_stmt = try ZigTag.@"return".create(t.arena, casted);
+    const body = try ZigTag.block_single.create(t.arena, ret_stmt);
+
+    return ZigTag.func.create(t.arena, .{
+        .is_pub = true,
+        .is_extern = false,
+        .is_export = false,
+        .is_inline = true,
+        .is_var_args = false,
+        .name = fn_name,
+        .linksection_string = null,
+        .explicit_callconv = null,
+        .params = fn_params,
+        .return_type = return_type,
+        .body = body,
+        .alignment = null,
+    });
+}
+
+const BitfieldTarget = struct {
+    pub const Kind = enum { normal, ptr };
+    kind: Kind,
+    ma: Node.MemberAccess,
+    record_qt: QualType,
+    record: Type.Record,
+    field: Type.Record.Field,
+    field_name: []const u8,
+};
+
+fn unwrapParenExpr(t: *const Translator, idx: Node.Index) Node.Index {
+    var cur = idx;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            else => return cur,
+        }
+    }
+}
+
+fn matchBitfieldMemberTarget(t: *Translator, expr_idx: Node.Index) !?BitfieldTarget {
+    const unwrapped = t.unwrapParenExpr(expr_idx);
+    const kind: BitfieldTarget.Kind, const ma = switch (unwrapped.get(t.tree)) {
+        .member_access_expr => |ma| .{ BitfieldTarget.Kind.normal, ma },
+        .member_access_ptr_expr => |ma| .{ BitfieldTarget.Kind.ptr, ma },
+        else => return null,
+    };
+    const base_info = switch (kind) {
+        .normal => ma.base.qt(t.tree),
+        .ptr => ma.base.qt(t.tree).childType(t.comp),
+    };
+    const record = base_info.getRecord(t.comp) orelse return null;
+    if (!recordHasBitfields(record)) return null;
+    const field = record.fields[ma.member_index];
+    const field_name = try t.bitfieldFieldName(base_info, record, ma.member_index);
+    return .{
+        .kind = kind,
+        .ma = ma,
+        .record_qt = base_info,
+        .record = record,
+        .field = field,
+        .field_name = field_name,
+    };
+}
+
+fn emitBitfieldFieldSet(
+    t: *Translator,
+    field: Type.Record.Field,
+    field_name: []const u8,
+    ptr_base: ZigNode,
+    rhs_val: ZigNode,
+) !ZigNode {
+    if (field.bit_width.unpack()) |bw| {
+        const int_ty_name = try t.bitfieldIntTypeName(field.qt, bw);
+        const int_ty = try ZigTag.type.create(t.arena, int_ty_name);
+        const casted_val = try t.createHelperCallNode(.cast, &.{ int_ty, rhs_val });
+        const setter_name = try std.fmt.allocPrint(t.arena, "set_{s}", .{field_name});
+        const setter_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ptr_base, .field_name = setter_name });
+        return ZigTag.call.create(t.arena, .{ .lhs = setter_access, .args = try t.arena.dupe(ZigNode, &.{casted_val}) });
+    }
+    if (isScalarBitfieldAccessible(t, field)) {
+        const int_ty_name = try t.bitfieldIntTypeName(field.qt, @intCast(field.layout.size_bits));
+        const int_ty = try ZigTag.type.create(t.arena, int_ty_name);
+        const casted_val = try t.createHelperCallNode(.cast, &.{ int_ty, rhs_val });
+        const setter_name = try std.fmt.allocPrint(t.arena, "set_{s}", .{field_name});
+        const setter_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ptr_base, .field_name = setter_name });
+        return ZigTag.call.create(t.arena, .{ .lhs = setter_access, .args = try t.arena.dupe(ZigNode, &.{casted_val}) });
+    }
+    const ptr_fn_name = try std.fmt.allocPrint(t.arena, "ptr_{s}", .{field_name});
+    const ptr_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ptr_base, .field_name = ptr_fn_name });
+    const ptr_call = try ZigTag.call.create(t.arena, .{ .lhs = ptr_access, .args = &.{} });
+    const deref_lhs = try ZigTag.deref.create(t.arena, ptr_call);
+    return t.createBinOpNode(.assign, deref_lhs, rhs_val);
+}
+
+fn emitBitfieldSetCall(
+    t: *Translator,
+    target: BitfieldTarget,
+    ptr_base: ZigNode,
+    rhs_val: ZigNode,
+) !ZigNode {
+    return t.emitBitfieldFieldSet(target.field, target.field_name, ptr_base, rhs_val);
+}
+
+fn isSkippedBitfieldInit(field_expr: Node.Index, field: Type.Record.Field, tree: *const aro.Tree) bool {
+    if (field_expr.get(tree) == .default_init_expr) return true;
+    if (field.bit_width.unpack()) |bw| {
+        if (field.name_tok == 0 or bw == 0) return true;
+    }
+    return false;
+}
+
+fn transBitfieldStructInit(
+    t: *Translator,
+    scope: *Scope,
+    struct_type: ZigNode,
+    base_qt: QualType,
+    struct_record: Type.Record,
+    items: []const Node.Index,
+) TransError!ZigNode {
+    var has_write = false;
+    for (items, struct_record.fields) |field_expr, field| {
+        if (!isSkippedBitfieldInit(field_expr, field, t.tree)) {
+            has_write = true;
+            break;
+        }
+    }
+    if (!has_write) {
+        return try ZigTag.std_mem_zeroes.create(t.arena, struct_type);
+    }
+
+    var block_scope = try Scope.Block.init(t, scope, true);
+    defer block_scope.deinit();
+
+    const tmp_name = try block_scope.reserveMangledName("bf_init");
+    const zero_init = try ZigTag.std_mem_zeroes.create(t.arena, struct_type);
+    try block_scope.statements.append(t.gpa, try ZigTag.var_decl.create(t.arena, .{
+        .is_pub = false,
+        .is_const = false,
+        .is_extern = false,
+        .is_export = false,
+        .is_threadlocal = false,
+        .alignment = null,
+        .linksection_string = null,
+        .name = tmp_name,
+        .type = struct_type,
+        .init = zero_init,
+    }));
+
+    const tmp_ident = try ZigTag.identifier.create(t.arena, tmp_name);
+    const tmp_ptr = try ZigTag.address_of.create(t.arena, tmp_ident);
+    for (items, struct_record.fields, 0..) |field_expr, field, field_index| {
+        if (isSkippedBitfieldInit(field_expr, field, t.tree)) continue;
+        const field_name = try t.bitfieldFieldName(base_qt, struct_record, field_index);
+        const val_node = if (field.bit_width.unpack() != null or isScalarBitfieldAccessible(t, field))
+            try t.toNonBool(try t.transExpr(&block_scope.base, field_expr, .used), field.qt)
+        else
+            try t.transInitializerExpr(&block_scope.base, field_expr, field.qt);
+        try block_scope.statements.append(t.gpa, try t.emitBitfieldFieldSet(field, field_name, tmp_ptr, val_node));
+    }
+
+    try block_scope.statements.append(t.gpa, try ZigTag.break_val.create(t.arena, .{
+        .label = block_scope.label,
+        .val = tmp_ident,
+    }));
+    return try block_scope.complete();
+}
+
+fn transBitfieldUnionInit(
+    t: *Translator,
+    scope: *Scope,
+    union_type: ZigNode,
+    base_qt: QualType,
+    union_record: Type.Record,
+    field_index: usize,
+    init_expr: Node.Index,
+    is_initializer: bool,
+) TransError!ZigNode {
+    const field = union_record.fields[field_index];
+    if (isSkippedBitfieldInit(init_expr, field, t.tree)) {
+        return try ZigTag.std_mem_zeroes.create(t.arena, union_type);
+    }
+
+    var block_scope = try Scope.Block.init(t, scope, true);
+    defer block_scope.deinit();
+
+    const tmp_name = try block_scope.reserveMangledName("bf_init");
+    const zero_init = try ZigTag.std_mem_zeroes.create(t.arena, union_type);
+    try block_scope.statements.append(t.gpa, try ZigTag.var_decl.create(t.arena, .{
+        .is_pub = false,
+        .is_const = false,
+        .is_extern = false,
+        .is_export = false,
+        .is_threadlocal = false,
+        .alignment = null,
+        .linksection_string = null,
+        .name = tmp_name,
+        .type = union_type,
+        .init = zero_init,
+    }));
+
+    const tmp_ident = try ZigTag.identifier.create(t.arena, tmp_name);
+    const tmp_ptr = try ZigTag.address_of.create(t.arena, tmp_ident);
+    const field_name = try t.bitfieldFieldName(base_qt, union_record, field_index);
+    const val_node = if (field.bit_width.unpack() != null or isScalarBitfieldAccessible(t, field))
+        try t.toNonBool(try t.transExpr(&block_scope.base, init_expr, .used), field.qt)
+    else if (is_initializer)
+        try t.transInitializerExpr(&block_scope.base, init_expr, field.qt)
+    else
+        try t.toNonBool(try t.transExprCoercing(&block_scope.base, init_expr, .used), field.qt);
+    try block_scope.statements.append(t.gpa, try t.emitBitfieldFieldSet(field, field_name, tmp_ptr, val_node));
+
+    try block_scope.statements.append(t.gpa, try ZigTag.break_val.create(t.arena, .{
+        .label = block_scope.label,
+        .val = tmp_ident,
+    }));
+    return try block_scope.complete();
+}
+
+fn bitfieldPtrBase(
+    t: *Translator,
+    scope: *Scope,
+    kind: BitfieldTarget.Kind,
+    base_idx: Node.Index,
+    opt_base: ?ZigNode,
+) TransError!ZigNode {
+    const base_node = opt_base orelse try t.transExpr(scope, base_idx, .used);
+    const lval = switch (kind) {
+        .normal => base_node,
+        .ptr => try ZigTag.deref.create(t.arena, base_node),
+    };
+    return ZigTag.address_of.create(t.arena, lval);
+}
+
+fn transBitfieldAssign(
+    t: *Translator,
+    scope: *Scope,
+    lhs_idx: Node.Index,
+    rhs_idx_opt: ?Node.Index,
+    used: ResultUsed,
+    precomputed_rhs: ZigNode,
+) TransError!?ZigNode {
+    const target = (try t.matchBitfieldMemberTarget(lhs_idx)) orelse return null;
+    const is_scalar_target = target.field.bit_width.unpack() != null or isScalarBitfieldAccessible(t, target.field);
+    if (used == .unused) {
+        const ptr_base = try t.bitfieldPtrBase(scope, target.kind, target.ma.base, null);
+        const rhs_val = if (rhs_idx_opt) |ri| blk: {
+            const rhs = if (is_scalar_target)
+                try t.transExpr(scope, ri, .used)
+            else
+                try t.transExprCoercing(scope, ri, .used);
+            break :blk try t.toNonBool(rhs, lhs_idx.qt(t.tree));
+        } else precomputed_rhs;
+        return try t.emitBitfieldSetCall(target, ptr_base, rhs_val);
+    }
+
+    var block_scope = try Scope.Block.init(t, scope, true);
+    defer block_scope.deinit();
+
+    const ref = try block_scope.reserveMangledName("ref");
+    const ptr_base = try t.bitfieldPtrBase(&block_scope.base, target.kind, target.ma.base, null);
+    const ref_decl = try ZigTag.var_simple.create(t.arena, .{ .name = ref, .init = ptr_base });
+    try block_scope.statements.append(t.gpa, ref_decl);
+
+    const ref_ident = try ZigTag.identifier.create(t.arena, ref);
+    const rhs_val = if (rhs_idx_opt) |ri| blk: {
+        const rhs = if (is_scalar_target)
+            try t.transExpr(&block_scope.base, ri, .used)
+        else
+            try t.transExprCoercing(&block_scope.base, ri, .used);
+        break :blk try t.toNonBool(rhs, lhs_idx.qt(t.tree));
+    } else precomputed_rhs;
+
+    try block_scope.statements.append(t.gpa, try t.emitBitfieldSetCall(target, ref_ident, rhs_val));
+
+    const ret_val = if (target.field.bit_width.unpack() != null or isScalarBitfieldAccessible(t, target.field)) blk: {
+        const getter_name = try std.fmt.allocPrint(t.arena, "get_{s}", .{target.field_name});
+        const getter_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ref_ident, .field_name = getter_name });
+        break :blk try ZigTag.call.create(t.arena, .{ .lhs = getter_access, .args = &.{} });
+    } else blk: {
+        const ptr_fn_name = try std.fmt.allocPrint(t.arena, "ptr_{s}", .{target.field_name});
+        const ptr_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ref_ident, .field_name = ptr_fn_name });
+        const ptr_call = try ZigTag.call.create(t.arena, .{ .lhs = ptr_access, .args = &.{} });
+        break :blk try ZigTag.deref.create(t.arena, ptr_call);
+    };
+
+    try block_scope.statements.append(t.gpa, try ZigTag.break_val.create(t.arena, .{
+        .label = block_scope.label,
+        .val = ret_val,
+    }));
+    return try block_scope.complete();
+}
+
+fn transBitfieldCompoundAssign(
+    t: *Translator,
+    scope: *Scope,
+    assign: Node.Binary,
+    used: ResultUsed,
+) TransError!?ZigNode {
+    const target = (try t.matchBitfieldMemberTarget(assign.lhs)) orelse return null;
+    var block_scope = try Scope.Block.init(t, scope, used == .used);
+    defer block_scope.deinit();
+
+    const ref = try block_scope.reserveMangledName("ref");
+    const ptr_expr = try t.bitfieldPtrBase(&block_scope.base, target.kind, target.ma.base, null);
+    const ref_decl = try ZigTag.var_simple.create(t.arena, .{ .name = ref, .init = ptr_expr });
+    try block_scope.statements.append(t.gpa, ref_decl);
+
+    const ref_ident = try ZigTag.identifier.create(t.arena, ref);
+
+    if (target.field.bit_width.unpack() != null or isScalarBitfieldAccessible(t, target.field)) {
+        const getter_name = try std.fmt.allocPrint(t.arena, "get_{s}", .{target.field_name});
+        const getter_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ref_ident, .field_name = getter_name });
+        const cur_val = try ZigTag.call.create(t.arena, .{ .lhs = getter_access, .args = &.{} });
+
+        const old_dummy = t.compound_assign_dummy;
+        defer t.compound_assign_dummy = old_dummy;
+        t.compound_assign_dummy = cur_val;
+
+        const rhs_node = try t.transExpr(&block_scope.base, assign.rhs, .used);
+        const set_call = try t.emitBitfieldSetCall(target, ref_ident, rhs_node);
+        try block_scope.statements.append(t.gpa, set_call);
+
+        if (used == .used) {
+            const ret_call = try ZigTag.call.create(t.arena, .{ .lhs = getter_access, .args = &.{} });
+            const break_node = try ZigTag.break_val.create(t.arena, .{
+                .label = block_scope.label,
+                .val = ret_call,
+            });
+            try block_scope.statements.append(t.gpa, break_node);
+        }
+        return try block_scope.complete();
+    }
+
+    const ptr_fn_name = try std.fmt.allocPrint(t.arena, "ptr_{s}", .{target.field_name});
+    const ptr_access = try ZigTag.field_access.create(t.arena, .{ .lhs = ref_ident, .field_name = ptr_fn_name });
+    const ptr_call = try ZigTag.call.create(t.arena, .{ .lhs = ptr_access, .args = &.{} });
+    const deref_lhs = try ZigTag.deref.create(t.arena, ptr_call);
+    if (try t.transCompoundAssignSimple(&block_scope.base, deref_lhs, assign)) |some| {
+        try block_scope.statements.append(t.gpa, some);
+    } else {
+        const old_dummy = t.compound_assign_dummy;
+        defer t.compound_assign_dummy = old_dummy;
+        t.compound_assign_dummy = deref_lhs;
+        const rhs_node = try t.transExprCoercing(&block_scope.base, assign.rhs, .used);
+        try block_scope.statements.append(t.gpa, try t.createBinOpNode(.assign, deref_lhs, rhs_node));
+    }
+    if (used == .used) {
+        try block_scope.statements.append(t.gpa, try ZigTag.break_val.create(t.arena, .{
+            .label = block_scope.label,
+            .val = deref_lhs,
+        }));
+    }
+    return try block_scope.complete();
+}
+
+// ====================================
+// Extended inline assembly & goto/labels
+// ====================================
+
+pub fn extractNarrowStringBytes(t: *Translator, node_idx: Node.Index) ?[]const u8 {
+    const val = t.tree.value_map.get(node_idx) orelse return null;
+    const bytes = t.comp.interner.get(val.ref()).bytes;
+    if (bytes.len == 0) return "";
+    return bytes[0 .. bytes.len - 1];
+}
+
+pub fn rewriteGccAsmTemplate(
+    arena: mem.Allocator,
+    raw: []const u8,
+    operand_names: []const []const u8,
+    is_extended: bool,
+) Error![]const u8 {
+    if (!is_extended) return arena.dupe(u8, raw);
+
+    var buf: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const ch = raw[i];
+        if (ch != '%' or i + 1 >= raw.len) {
+            try buf.append(arena, ch);
+            i += 1;
+            continue;
+        }
+        const next = raw[i + 1];
+        if (next == '%' or next == '=') {
+            try buf.append(arena, ch);
+            try buf.append(arena, next);
+            i += 2;
+            continue;
+        }
+
+        // Check for optional single-letter modifier, e.g. %w0 or %w[name] -> %[sym:w].
+        var mod_char: ?u8 = null;
+        var pos = i + 1;
+        if (std.ascii.isAlphabetic(next) and pos + 1 < raw.len and
+            (raw[pos + 1] == '[' or std.ascii.isDigit(raw[pos + 1])))
+        {
+            mod_char = next;
+            pos += 1;
+        }
+
+        if (pos < raw.len and raw[pos] == '[') {
+            if (std.mem.indexOfScalarPos(u8, raw, pos + 1, ']')) |end_br| {
+                const sym = raw[pos + 1 .. end_br];
+                if (mod_char) |m| {
+                    try buf.print(arena, "%[{s}:{c}]", .{ sym, m });
+                } else {
+                    try buf.print(arena, "%[{s}]", .{sym});
+                }
+                i = end_br + 1;
+                continue;
+            }
+        } else if (pos < raw.len and std.ascii.isDigit(raw[pos])) {
+            var end_dig = pos + 1;
+            while (end_dig < raw.len and std.ascii.isDigit(raw[end_dig])) : (end_dig += 1) {}
+            if (std.fmt.parseInt(usize, raw[pos..end_dig], 10)) |op_idx| {
+                if (op_idx < operand_names.len) {
+                    const sym = operand_names[op_idx];
+                    if (mod_char) |m| {
+                        try buf.print(arena, "%[{s}:{c}]", .{ sym, m });
+                    } else {
+                        try buf.print(arena, "%[{s}]", .{sym});
+                    }
+                    i = end_dig;
+                    continue;
+                }
+            } else |_| {}
+        }
+
+        try buf.append(arena, ch);
+        try buf.append(arena, next);
+        i += 2;
+    }
+    return buf.items;
+}
+
+pub fn normalizeAsmClobber(t: *const Translator, raw: []const u8) ?[]const u8 {
+    const clean = if (std.mem.startsWith(u8, raw, "%")) raw[1..] else raw;
+    if (clean.len == 0) return null;
+    if (std.mem.eql(u8, clean, "cc")) {
+        return switch (t.comp.target.cpu.arch) {
+            .x86_16, .x86, .x86_64 => "cc",
+            .aarch64, .aarch64_be => "nzcv",
+            .arm, .armeb, .thumb, .thumbeb => "cpsr",
+            .avr => "flags",
+            .sparc => "icc",
+            .sparc64 => "xcc",
+            else => null,
+        };
+    }
+    return clean;
+}
+
+fn transAsmStmt(t: *Translator, scope: *Scope, asm_stmt: Node.AsmStmt) TransError!ZigNode {
+    if (asm_stmt.quals.goto or asm_stmt.labels.len > 0) {
+        return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "TODO asm goto", .{});
+    }
+
+    const raw_template = t.extractNarrowStringBytes(asm_stmt.asm_str) orelse
+        return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "unable to translate non-constant asm template", .{});
+
+    const is_extended = asm_stmt.outputs.len > 0 or asm_stmt.inputs.len > 0 or asm_stmt.clobbers.len > 0;
+    const is_volatile = asm_stmt.quals.@"volatile" or !is_extended;
+
+    const total_explicit = asm_stmt.outputs.len + asm_stmt.inputs.len;
+    const op_sym_names = try t.arena.alloc([]const u8, total_explicit);
+    for (asm_stmt.outputs, 0..) |out, idx| {
+        op_sym_names[idx] = if (out.name != 0)
+            t.tree.tokSlice(out.name)
+        else
+            try std.fmt.allocPrint(t.arena, "__op{d}", .{idx});
+    }
+    for (asm_stmt.inputs, 0..) |inp, idx| {
+        const flat_idx = asm_stmt.outputs.len + idx;
+        op_sym_names[flat_idx] = if (inp.name != 0)
+            t.tree.tokSlice(inp.name)
+        else
+            try std.fmt.allocPrint(t.arena, "__op{d}", .{flat_idx});
+    }
+
+    const rewritten = try rewriteGccAsmTemplate(t.arena, raw_template, op_sym_names, is_extended);
+    const quoted_template = try std.fmt.allocPrint(t.arena, "\"{f}\"", .{std.zig.fmtString(rewritten)});
+    const template_node = try ZigTag.string_literal.create(t.arena, quoted_template);
+
+    var clobbers_list: std.ArrayList([]const u8) = .empty;
+    defer clobbers_list.deinit(t.gpa);
+    for (asm_stmt.clobbers) |clob_idx| {
+        const raw_clob = t.extractNarrowStringBytes(clob_idx) orelse
+            return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "unable to translate non-constant asm clobber", .{});
+        const clean_clob = t.normalizeAsmClobber(raw_clob) orelse continue;
+        var dup = false;
+        for (clobbers_list.items) |existing| {
+            if (std.mem.eql(u8, existing, clean_clob)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try clobbers_list.append(t.gpa, clean_clob);
+    }
+
+    if (asm_stmt.outputs.len == 0) {
+        const inputs_out = try t.arena.alloc(ast.Payload.AsmInput, asm_stmt.inputs.len);
+        for (asm_stmt.inputs, 0..) |inp, idx| {
+            const raw_c = t.extractNarrowStringBytes(inp.constraint) orelse
+                return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "unable to translate non-constant asm constraint", .{});
+            const expr_node = try t.transExpr(scope, inp.expr, .used);
+            inputs_out[idx] = .{
+                .asm_symbolic_name = op_sym_names[idx],
+                .constraint = raw_c,
+                .expr = expr_node,
+            };
+        }
+        return ZigTag.asm_full.create(t.arena, .{
+            .is_volatile = is_volatile,
+            .asm_str = template_node,
+            .outputs = &.{},
+            .inputs = inputs_out,
+            .clobbers = try t.arena.dupe([]const u8, clobbers_list.items),
+        });
+    }
+
+    var block_scope = try Scope.Block.init(t, scope, false);
+    defer block_scope.deinit();
+
+    var outputs_out: std.ArrayList(ast.Payload.AsmOutput) = .empty;
+    defer outputs_out.deinit(t.gpa);
+    var inputs_out: std.ArrayList(ast.Payload.AsmInput) = .empty;
+    defer inputs_out.deinit(t.gpa);
+    var writebacks: std.ArrayList(ZigNode) = .empty;
+    defer writebacks.deinit(t.gpa);
+
+    for (asm_stmt.outputs, 0..) |out, idx| {
+        const raw_c = std.mem.trim(u8, t.extractNarrowStringBytes(out.constraint) orelse
+            return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "unable to translate non-constant asm constraint", .{}), " \t");
+        if (raw_c.len == 0 or (raw_c[0] != '=' and raw_c[0] != '+')) {
+            return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "unsupported asm output constraint '{s}'", .{raw_c});
+        }
+        const is_readwrite = raw_c[0] == '+';
+        const out_constraint = if (is_readwrite)
+            try std.fmt.allocPrint(t.arena, "={s}", .{raw_c[1..]})
+        else
+            raw_c;
+
+        const out_qt = out.expr.qt(t.tree);
+        const out_ty = try t.transType(&block_scope.base, out_qt, asm_stmt.asm_tok);
+        const tmp_name = try block_scope.reserveMangledName("asm_out");
+        const init_node = if (is_readwrite)
+            try t.toNonBool(try t.transExprCoercing(&block_scope.base, out.expr, .used), out_qt)
+        else
+            ZigTag.undefined_literal.init();
+
+        const tmp_decl = try ZigTag.var_decl.create(t.arena, .{
+            .is_pub = false,
+            .is_const = false,
+            .is_extern = false,
+            .is_export = false,
+            .is_threadlocal = false,
+            .alignment = null,
+            .linksection_string = null,
+            .name = tmp_name,
+            .type = out_ty,
+            .init = init_node,
+        });
+        try block_scope.statements.append(t.gpa, tmp_decl);
+
+        const tmp_ident = try ZigTag.identifier.create(t.arena, tmp_name);
+        try outputs_out.append(t.gpa, .{
+            .asm_symbolic_name = op_sym_names[idx],
+            .constraint = out_constraint,
+            .variable_name = tmp_name,
+        });
+        if (is_readwrite) {
+            try inputs_out.append(t.gpa, .{
+                .asm_symbolic_name = try std.fmt.allocPrint(t.arena, "__tie{d}", .{idx}),
+                .constraint = try std.fmt.allocPrint(t.arena, "{d}", .{idx}),
+                .expr = tmp_ident,
+            });
+        }
+
+        const wb = (try t.transBitfieldAssign(&block_scope.base, out.expr, null, .unused, tmp_ident)) orelse blk: {
+            const lval = try t.transExpr(&block_scope.base, out.expr, .used);
+            break :blk try t.createBinOpNode(.assign, lval, tmp_ident);
+        };
+        try writebacks.append(t.gpa, wb);
+    }
+
+    for (asm_stmt.inputs, 0..) |inp, idx| {
+        const raw_c = t.extractNarrowStringBytes(inp.constraint) orelse
+            return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "unable to translate non-constant asm constraint", .{});
+        const expr_node = try t.transExpr(&block_scope.base, inp.expr, .used);
+        try inputs_out.append(t.gpa, .{
+            .asm_symbolic_name = op_sym_names[asm_stmt.outputs.len + idx],
+            .constraint = raw_c,
+            .expr = expr_node,
+        });
+    }
+
+    const asm_node = try ZigTag.asm_full.create(t.arena, .{
+        .is_volatile = is_volatile,
+        .asm_str = template_node,
+        .outputs = try t.arena.dupe(ast.Payload.AsmOutput, outputs_out.items),
+        .inputs = try t.arena.dupe(ast.Payload.AsmInput, inputs_out.items),
+        .clobbers = try t.arena.dupe([]const u8, clobbers_list.items),
+    });
+    try block_scope.statements.append(t.gpa, asm_node);
+    for (writebacks.items) |wb| {
+        try block_scope.statements.append(t.gpa, wb);
+    }
+    return try block_scope.complete();
+}
+
+fn hasGotoInStmt(tree: *const Tree, node_idx: Node.Index) bool {
+    switch (node_idx.get(tree)) {
+        .goto_stmt, .computed_goto_stmt, .addr_of_label => return true,
+        .compound_stmt => |cs| {
+            for (cs.body) |s| {
+                if (hasGotoInStmt(tree, s)) return true;
+            }
+            return false;
+        },
+        .if_stmt => |is| {
+            if (hasGotoInStmt(tree, is.then_body)) return true;
+            if (is.else_body) |eb| return hasGotoInStmt(tree, eb);
+            return false;
+        },
+        .while_stmt => |ws| return hasGotoInStmt(tree, ws.body),
+        .do_while_stmt => |dws| return hasGotoInStmt(tree, dws.body),
+        .for_stmt => |fs| return hasGotoInStmt(tree, fs.body),
+        .switch_stmt => |ss| return hasGotoInStmt(tree, ss.body),
+        .case_stmt => |cs| return hasGotoInStmt(tree, cs.body),
+        .default_stmt => |ds| return hasGotoInStmt(tree, ds.body),
+        .labeled_stmt => |ls| return hasGotoInStmt(tree, ls.body),
+        .decl_stmt => |ds| {
+            for (ds.decls) |d| {
+                if (hasGotoInStmt(tree, d)) return true;
+            }
+            return false;
+        },
+        .variable => |v| {
+            if (v.initializer) |init_idx| return hasGotoInStmt(tree, init_idx);
+            return false;
+        },
+        .array_init_expr, .struct_init_expr => |ci| {
+            for (ci.items) |item| {
+                if (hasGotoInStmt(tree, item)) return true;
+            }
+            return false;
+        },
+        .union_init_expr => |ui| {
+            if (ui.initializer) |init_idx| return hasGotoInStmt(tree, init_idx);
+            return false;
+        },
+        .paren_expr => |pe| return hasGotoInStmt(tree, pe.operand),
+        .cast => |c| return hasGotoInStmt(tree, c.operand),
+        .cond_expr, .binary_cond_expr => |ce| {
+            return hasGotoInStmt(tree, ce.then_expr) or hasGotoInStmt(tree, ce.else_expr);
+        },
+        else => return false,
+    }
+}
+
+fn transGotoStmt(t: *Translator, scope: *Scope, goto_stmt: Node.GotoStmt) TransError!ZigNode {
+    const label_map = t.goto_label_ids orelse
+        return t.fail(error.UnsupportedTranslation, goto_stmt.label_tok, "TODO goto", .{});
+    const pc_name = t.goto_pc_name.?;
+    const loop_label = t.goto_loop_label.?;
+
+    const label_name = t.tree.tokSlice(goto_stmt.label_tok);
+    const id = label_map.get(label_name) orelse
+        return t.fail(error.UnsupportedTranslation, goto_stmt.label_tok, "undeclared goto label '{s}'", .{label_name});
+
+    var blk_scope = try Scope.Block.init(t, scope, false);
+    defer blk_scope.deinit();
+
+    const pc_assign = try t.createBinOpNode(
+        .assign,
+        try ZigTag.identifier.create(t.arena, pc_name),
+        try t.createNumberNode(id),
+    );
+    try blk_scope.statements.append(t.gpa, pc_assign);
+    try blk_scope.statements.append(t.gpa, try ZigTag.continue_label.create(t.arena, .{ .label = loop_label }));
+    return try blk_scope.complete();
+}
+
+fn transComputedGotoStmt(t: *Translator, scope: *Scope, cgt: Node.ComputedGotoStmt) TransError!ZigNode {
+    if (t.goto_label_ids == null) {
+        return t.fail(error.UnsupportedTranslation, cgt.goto_tok, "TODO goto", .{});
+    }
+    const pc_name = t.goto_pc_name.?;
+    const loop_label = t.goto_loop_label.?;
+
+    var blk_scope = try Scope.Block.init(t, scope, false);
+    defer blk_scope.deinit();
+
+    const target_ptr = try t.transExpr(&blk_scope.base, cgt.expr, .used);
+    const target_pc = try ZigTag.int_from_ptr.create(t.arena, target_ptr);
+    const pc_assign = try t.createBinOpNode(.assign, try ZigTag.identifier.create(t.arena, pc_name), target_pc);
+    try blk_scope.statements.append(t.gpa, pc_assign);
+    try blk_scope.statements.append(t.gpa, try ZigTag.continue_label.create(t.arena, .{ .label = loop_label }));
+    return try blk_scope.complete();
+}
+
+fn transHoistedGotoVarDecl(
+    t: *Translator,
+    seg_scope: *Scope,
+    hoist_bs: *Scope.Block,
+    variable: Node.Variable,
+    decl_node: Node.Index,
+) TransError!ZigNode {
+    if (variable.storage_class == .@"extern" or variable.storage_class == .static or variable.thread_local) {
+        try t.transVarDecl(&hoist_bs.base, variable, decl_node);
+        return ZigTag.declaration.init();
+    }
+
+    const base_name = t.tree.tokSlice(variable.name_tok);
+    const name = try hoist_bs.makeMangledName(base_name);
+
+    if (t.typeWasDemotedToOpaque(variable.qt)) {
+        try t.failDecl(seg_scope, variable.name_tok, name, "local variable has opaque type", .{});
+        return ZigTag.declaration.init();
+    }
+
+    const type_node = (if (variable.initializer) |init_idx|
+        t.transTypeInit(&hoist_bs.base, variable.qt, init_idx, variable.name_tok)
+    else
+        t.transType(&hoist_bs.base, variable.qt, variable.name_tok)) catch |err| switch (err) {
+        error.UnsupportedType => {
+            try t.failDecl(seg_scope, variable.name_tok, name, "unable to translate variable declaration type", .{});
+            return ZigTag.declaration.init();
+        },
+        else => |e| return e,
+    };
+
+    const decl_node_zig = try ZigTag.var_decl.create(t.arena, .{
+        .is_pub = false,
+        .is_const = false,
+        .is_extern = false,
+        .is_export = false,
+        .is_threadlocal = false,
+        .linksection_string = null,
+        .alignment = t.tree.attr_map.requestedAlignment(decl_node, t.comp) orelse null,
+        .name = name,
+        .type = type_node,
+        .init = ZigTag.undefined_literal.init(),
+    });
+    try hoist_bs.base.appendNode(decl_node_zig);
+    try hoist_bs.discardVariable(name);
+
+    if (variable.initializer) |init_idx| {
+        const init_val = if (init_idx.get(t.tree) == .string_literal_expr)
+            try t.transStringLiteralInitializer(init_idx, init_idx.get(t.tree).string_literal_expr, type_node)
+        else
+            t.transExprCoercing(seg_scope, init_idx, .used) catch |err| switch (err) {
+                error.UnsupportedTranslation, error.UnsupportedType => {
+                    try t.failDecl(seg_scope, variable.name_tok, name, "unable to resolve var init expr", .{});
+                    return ZigTag.declaration.init();
+                },
+                else => |e| return e,
+            };
+        const assign_node = try t.createBinOpNode(
+            .assign,
+            try ZigTag.identifier.create(t.arena, name),
+            try t.toNonBool(init_val, variable.qt),
+        );
+        return assign_node;
+    }
+    return ZigTag.declaration.init();
+}
+
+fn transGotoFnBody(
+    t: *Translator,
+    fn_block_scope: *Scope.Block,
+    body_stmt: Node.CompoundStmt,
+    return_qt: QualType,
+) TransError!void {
+    const GotoSegment = struct {
+        stmts: std.ArrayList(Node.Index) = .empty,
+    };
+
+    var segments: std.ArrayList(GotoSegment) = .empty;
+    defer {
+        for (segments.items) |*seg| seg.stmts.deinit(t.gpa);
+        segments.deinit(t.gpa);
+    }
+    var label_map: std.StringHashMapUnmanaged(u32) = .empty;
+    defer label_map.deinit(t.gpa);
+
+    // Entry segment has ID 0; labels start at 1 (so &&lbl has non-zero @ptrFromInt(id)).
+    try segments.append(t.gpa, .{});
+    for (body_stmt.body) |raw_stmt| {
+        var cur = raw_stmt;
+        while (cur.get(t.tree) == .labeled_stmt) {
+            const ls = cur.get(t.tree).labeled_stmt;
+            const lbl_name = t.tree.tokSlice(ls.label_tok);
+            const new_id: u32 = @intCast(segments.items.len);
+            try label_map.put(t.gpa, lbl_name, new_id);
+            try segments.append(t.gpa, .{});
+            cur = ls.body;
+        }
+        try segments.items[segments.items.len - 1].stmts.append(t.gpa, cur);
+    }
+
+    const pc_name = try fn_block_scope.reserveMangledName("__goto_pc");
+    const loop_label = try fn_block_scope.reserveMangledName("__goto_loop");
+
+    const pc_decl = try ZigTag.var_decl.create(t.arena, .{
+        .is_pub = false,
+        .is_const = false,
+        .is_extern = false,
+        .is_export = false,
+        .is_threadlocal = false,
+        .alignment = null,
+        .linksection_string = null,
+        .name = pc_name,
+        .type = try ZigTag.type.create(t.arena, "usize"),
+        .init = ZigTag.zero_literal.init(),
+    });
+    try fn_block_scope.statements.append(t.gpa, pc_decl);
+
+    const old_map = t.goto_label_ids;
+    const old_pc = t.goto_pc_name;
+    const old_loop = t.goto_loop_label;
+    const old_hoist = t.goto_hoist_scope;
+    defer {
+        t.goto_label_ids = old_map;
+        t.goto_pc_name = old_pc;
+        t.goto_loop_label = old_loop;
+        t.goto_hoist_scope = old_hoist;
+    }
+    t.goto_label_ids = &label_map;
+    t.goto_pc_name = pc_name;
+    t.goto_loop_label = loop_label;
+    t.goto_hoist_scope = fn_block_scope;
+
+    var cases: std.ArrayList(ZigNode) = .empty;
+    defer cases.deinit(t.gpa);
+    try cases.ensureUnusedCapacity(t.gpa, segments.items.len + 1);
+
+    for (segments.items, 0..) |seg, seg_id| {
+        var seg_block = try Scope.Block.init(t, &fn_block_scope.base, false);
+        defer seg_block.deinit();
+
+        var hit_noreturn = false;
+        for (seg.stmts.items) |stmt_idx| {
+            const res = try t.transStmt(&seg_block.base, stmt_idx);
+            switch (res.tag()) {
+                .declaration, .empty_block => {},
+                else => {
+                    try seg_block.statements.append(t.gpa, res);
+                    if (res.isNoreturn()) {
+                        hit_noreturn = true;
+                        break;
+                    }
+                },
+            }
+        }
+
+        if (!hit_noreturn) {
+            if (seg_id + 1 < segments.items.len) {
+                const next_assign = try t.createBinOpNode(
+                    .assign,
+                    try ZigTag.identifier.create(t.arena, pc_name),
+                    try t.createNumberNode(seg_id + 1),
+                );
+                try seg_block.statements.append(t.gpa, next_assign);
+                try seg_block.statements.append(t.gpa, try ZigTag.continue_label.create(t.arena, .{ .label = loop_label }));
+            } else if (return_qt.is(t.comp, .void)) {
+                try seg_block.statements.append(t.gpa, ZigTag.return_void.init());
+            } else {
+                try seg_block.statements.append(t.gpa, try ZigTag.@"return".create(t.arena, ZigTag.undefined_literal.init()));
+            }
+        }
+
+        const prong_body = try seg_block.complete();
+        const case_num = try t.createNumberNode(seg_id);
+        cases.appendAssumeCapacity(try ZigTag.switch_prong.create(t.arena, .{
+            .cases = try t.arena.dupe(ZigNode, &.{case_num}),
+            .cond = prong_body,
+        }));
+    }
+
+    cases.appendAssumeCapacity(try ZigTag.switch_else.create(t.arena, ZigTag.@"unreachable".init()));
+
+    const switch_node = try ZigTag.@"switch".create(t.arena, .{
+        .cond = try ZigTag.identifier.create(t.arena, pc_name),
+        .cases = try t.arena.dupe(ZigNode, cases.items),
+    });
+    const loop_body = try ZigTag.block_single.create(t.arena, switch_node);
+    const loop_node = try ZigTag.while_true_labeled.create(t.arena, .{
+        .label = loop_label,
+        .body = loop_body,
+    });
+    try fn_block_scope.statements.append(t.gpa, loop_node);
+}
+
 // =================
 // Macro translation
 // =================
+
+pub fn isKnownMacroIdent(t: *Translator, scope: *Scope, slice: []const u8) bool {
+    return scope.getAlias(slice) != null or
+        t.global_scope.contains(slice) or
+        builtins.map.has(slice) or
+        builtin_typedef_map.has(slice) or
+        t.typedefs.contains(slice);
+}
+
+fn macroNeedsFallbackExpansion(t: *Translator, tokens: []const CToken) bool {
+    if (tokens.len == 0) return false;
+    switch (tokens[0].id) {
+        .keyword_extern,
+        .keyword_static,
+        .keyword_typedef,
+        .keyword_inline,
+        .keyword_inline1,
+        .keyword_inline2,
+        .keyword_static_assert,
+        .keyword_thread_local,
+        .keyword_thread,
+        .keyword_attribute1,
+        .keyword_attribute2,
+        .keyword_declspec,
+        .hash_hash,
+        => return false,
+        else => {},
+    }
+    if (tokens[tokens.len - 1].id == .hash_hash) return false;
+    for (tokens) |tok| {
+        switch (tok.id) {
+            .hash, .hash_hash => return true,
+            .identifier, .extended_identifier => {
+                const slice = t.pp.tokSlice(tok);
+                if (t.pp.defines.contains(slice)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
 
 fn transMacros(t: *Translator) !void {
     var tok_list: std.ArrayList(CToken) = .empty;
@@ -4345,6 +5733,26 @@ fn transMacros(t: *Translator) !void {
 
     var pattern_list = try PatternList.init(t.gpa);
     defer pattern_list.deinit(t.gpa);
+
+    var sub_diag: aro.Diagnostics = .{ .output = .ignore };
+    var sub_pp: ?aro.Preprocessor = null;
+    defer if (sub_pp) |*pp| pp.deinit();
+    var synth_buf: std.ArrayList(u8) = .empty;
+    defer synth_buf.deinit(t.gpa);
+    var exp_tok_list: std.ArrayList(CToken) = .empty;
+    defer exp_tok_list.deinit(t.gpa);
+    var exp_slice_buf: std.ArrayList(u8) = .empty;
+    defer exp_slice_buf.deinit(t.gpa);
+    var synth_counter: u32 = 0;
+
+    // Preserve `t.comp.generated_buf`'s backing allocation while `sub_pp` runs,
+    // because AST nodes from `transTopLevelDecls` (e.g. implicit `__builtin_va_list`
+    // typedefs) borrow slices directly into `generated_buf.items`.
+    var saved_gen_buf: ?std.ArrayList(u8) = null;
+    defer if (saved_gen_buf) |orig| {
+        t.comp.generated_buf.deinit(t.gpa);
+        t.comp.generated_buf = orig;
+    };
 
     for (t.pp.defines.keys(), t.pp.defines.values()) |name, macro| {
         if (macro.isBuiltin()) continue;
@@ -4389,22 +5797,185 @@ fn transMacros(t: *Translator) !void {
             continue;
         }
 
+        const macro_src = t.comp.getSource(macro.loc.id).buf;
         var macro_translator: MacroTranslator = .{
             .t = t,
             .tokens = tok_list.items,
-            .source = t.comp.getSource(macro.loc.id).buf,
+            .source = macro_src,
             .name = name,
             .macro = macro,
+            .suppress_fail_decl = true,
         };
 
-        const res = if (macro.is_func)
+        var pass1_ok = true;
+        const res1 = if (macro.is_func)
             macro_translator.transFnMacro()
         else
             macro_translator.transMacro();
-        res catch |err| switch (err) {
-            error.ParseError => continue,
+        res1 catch |err| switch (err) {
+            error.ParseError => pass1_ok = false,
             error.OutOfMemory => |e| return e,
         };
+        if (pass1_ok) continue;
+
+        const pass1_msg = macro_translator.last_fail_msg;
+        var pass2_msg: ?[]const u8 = null;
+
+        if (!macro.var_args and macro.params.len <= 16 and tok_list.items.len > 0 and t.macroNeedsFallbackExpansion(tok_list.items)) pass2: {
+            const old_diag = t.comp.diagnostics;
+            t.comp.diagnostics = &sub_diag;
+            defer t.comp.diagnostics = old_diag;
+
+            if (sub_pp == null) {
+                var tmp_gen: std.ArrayList(u8) = .empty;
+                try tmp_gen.appendSlice(t.gpa, t.comp.generated_buf.items);
+                saved_gen_buf = t.comp.generated_buf;
+                t.comp.generated_buf = tmp_gen;
+
+                var pp = aro.Preprocessor.init(t.comp, .{
+                    .base_file = macro.loc.id,
+                    .add_builtin_macros = false,
+                }) catch break :pass2;
+                pp.defines.deinit(t.gpa);
+                pp.defines = try t.pp.defines.clone(t.gpa);
+                sub_pp = pp;
+            }
+
+            const prev_sources_len = t.comp.sources.count();
+            const base_gen_len = saved_gen_buf.?.items.len;
+            const base_gen_line = sub_pp.?.generated_line;
+            defer {
+                for (sub_pp.?.expansion_entries.items(.locs)) |exp_locs| {
+                    aro.Tree.TokenWithExpansionLocs.free(exp_locs, t.gpa);
+                }
+                sub_pp.?.expansion_entries.shrinkRetainingCapacity(0);
+                sub_pp.?.tokens.shrinkRetainingCapacity(0);
+                t.comp.generated_buf.shrinkRetainingCapacity(base_gen_len);
+                sub_pp.?.generated_line = base_gen_line;
+                if (t.comp.sources.count() == prev_sources_len + 1) {
+                    const kv = t.comp.sources.pop().?;
+                    _ = sub_pp.?.m_times.remove(kv.value.id);
+                    _ = sub_pp.?.include_guards.remove(kv.value.id);
+                    t.gpa.free(kv.value.path);
+                    t.gpa.free(kv.value.buf);
+                    t.gpa.free(kv.value.splice_locs);
+                }
+            }
+
+            synth_buf.items.len = 0;
+            try synth_buf.appendSlice(t.gpa, name);
+            if (macro.is_func) {
+                try synth_buf.append(t.gpa, '(');
+                for (0..macro.params.len) |p_idx| {
+                    if (p_idx != 0) try synth_buf.appendSlice(t.gpa, ", ");
+                    try synth_buf.print(t.gpa, "__tc_p{d}", .{p_idx});
+                }
+                try synth_buf.append(t.gpa, ')');
+            }
+            try synth_buf.append(t.gpa, '\n');
+
+            var path_buf: [48]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "<tc-exp-{d}>", .{synth_counter}) catch unreachable;
+            synth_counter += 1;
+
+            const synth_src = t.comp.addSourceFromBuffer(path, synth_buf.items) catch break :pass2;
+            const tok_start = sub_pp.?.tokens.len;
+            const eof_tok = sub_pp.?.preprocess(synth_src) catch break :pass2;
+            aro.Tree.TokenWithExpansionLocs.free(eof_tok.expansion_locs, t.gpa);
+
+            exp_tok_list.items.len = 0;
+            exp_slice_buf.items.len = 0;
+            const ids = sub_pp.?.tokens.items(.id);
+            const locs = sub_pp.?.tokens.items(.loc);
+            var leaked_placeholder = false;
+
+            for (tok_start..sub_pp.?.tokens.len) |idx| {
+                const id = ids[idx];
+                switch (id) {
+                    .invalid, .whitespace, .comment, .macro_ws, .nl, .eof, .include_start, .include_resume, .placemarker => continue,
+                    else => {},
+                }
+                const slice = id.lexeme() orelse t.comp.locSlice(locs[idx]);
+                if (macro.is_func and (id == .identifier or id == .extended_identifier)) {
+                    if (std.mem.startsWith(u8, slice, "__tc_p")) {
+                        if (std.fmt.parseInt(u32, slice[6..], 10)) |p_idx| {
+                            if (p_idx < macro.params.len) {
+                                try exp_tok_list.append(t.gpa, .{
+                                    .id = .macro_param,
+                                    .source = macro.loc.id,
+                                    .start = 0,
+                                    .end = p_idx,
+                                    .line = 1,
+                                });
+                                continue;
+                            }
+                        } else |_| {}
+                    }
+                }
+                if (macro.is_func and std.mem.indexOf(u8, slice, "__tc_p") != null) {
+                    leaked_placeholder = true;
+                    break;
+                }
+                const s_off = exp_slice_buf.items.len;
+                try exp_slice_buf.appendSlice(t.gpa, slice);
+                const e_off = exp_slice_buf.items.len;
+                try exp_tok_list.append(t.gpa, .{
+                    .id = id,
+                    .source = .generated,
+                    .start = @intCast(s_off),
+                    .end = @intCast(e_off),
+                    .line = 1,
+                });
+            }
+
+            if (leaked_placeholder or exp_tok_list.items.len == 0) break :pass2;
+            const exp_source = try t.arena.dupe(u8, exp_slice_buf.items);
+            if (!macro.is_func and (exp_tok_list.items[0].id == .identifier or exp_tok_list.items[0].id == .extended_identifier)) {
+                const first = exp_tok_list.items[0];
+                if (std.mem.eql(u8, exp_source[first.start..first.end], name)) break :pass2;
+            }
+
+            if (macro.is_func) {
+                const ms: PatternList.MacroSlicer = .{
+                    .tokens = exp_tok_list.items,
+                    .source = exp_source,
+                    .params = @intCast(macro.params.len),
+                };
+                if (try pattern_list.match(ms)) |impl| {
+                    const decl = try ZigTag.pub_var_simple.create(t.arena, .{
+                        .name = name,
+                        .init = try t.createHelperCallNode(impl, null),
+                    });
+                    try t.addTopLevelDecl(name, decl);
+                    continue;
+                }
+            }
+
+            if (t.checkTranslatableMacro(exp_tok_list.items, macro.params) != null) break :pass2;
+
+            var mt2: MacroTranslator = .{
+                .t = t,
+                .tokens = exp_tok_list.items,
+                .source = exp_source,
+                .name = name,
+                .macro = macro,
+                .suppress_fail_decl = true,
+            };
+            var pass2_ok = true;
+            const res2 = if (macro.is_func)
+                mt2.transFnMacro()
+            else
+                mt2.transMacro();
+            res2 catch |err| switch (err) {
+                error.ParseError => pass2_ok = false,
+                error.OutOfMemory => |e| return e,
+            };
+            if (pass2_ok) continue;
+            pass2_msg = mt2.last_fail_msg;
+        }
+
+        const msg = pass1_msg orelse pass2_msg orelse "unable to translate macro";
+        try t.failDeclExtra(&t.global_scope.base, macro.loc, name, "{s}", .{msg});
     }
 }
 
@@ -4414,6 +5985,7 @@ const MacroTranslateError = union(enum) {
 };
 
 fn checkTranslatableMacro(t: *Translator, tokens: []const CToken, params: []const []const u8) ?MacroTranslateError {
+    _ = t;
     var last_is_type_kw = false;
     var i: usize = 0;
     while (i < tokens.len) : (i += 1) {
@@ -4427,12 +5999,6 @@ fn checkTranslatableMacro(t: *Translator, tokens: []const CToken, params: []cons
             .macro_param, .macro_param_no_expand => {
                 if (last_is_type_kw) {
                     return .{ .invalid_arg_usage = params[token.end] };
-                }
-            },
-            .identifier, .extended_identifier => {
-                const identifier = t.pp.tokSlice(token);
-                if (!t.global_scope.contains(identifier) and !builtins.map.has(identifier)) {
-                    return .{ .undefined_identifier = identifier };
                 }
             },
             else => {},

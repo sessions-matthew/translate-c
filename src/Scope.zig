@@ -280,9 +280,16 @@ pub const Root = struct {
             const decls_ptr = switch (members.container_decl_ptr.tag()) {
                 .@"struct", .@"union" => blk_record: {
                     const payload: *ast.Payload.Container = @alignCast(@fieldParentPtr("base", members.container_decl_ptr.ptr_otherwise));
-                    // Avoid duplication with field names
+                    // Avoid duplication with field names and existing container decls (e.g. bitfield helpers)
                     for (payload.data.fields) |field| {
                         try member_names.put(gpa, field.name, {});
+                    }
+                    for (payload.data.decls) |decl| {
+                        if (decl.castTag(.func)) |f| {
+                            if (f.data.name) |n| try member_names.put(gpa, n, {});
+                        } else if (decl.castTag(.pub_inline_fn)) |f| {
+                            try member_names.put(gpa, f.data.name, {});
+                        }
                     }
                     break :blk_record &payload.data.decls;
                 },

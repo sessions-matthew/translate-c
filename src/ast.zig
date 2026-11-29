@@ -42,6 +42,8 @@ pub const Node = extern union {
         @"while",
         /// while (true) operand
         while_true,
+        /// label: while (true) operand
+        while_true_labeled,
         @"switch",
         /// else => operand,
         switch_else,
@@ -49,6 +51,7 @@ pub const Node = extern union {
         switch_prong,
         break_val,
         break_label,
+        continue_label,
         @"return",
         field_access,
         field_builtin,
@@ -190,6 +193,7 @@ pub const Node = extern union {
         helper_ref,
 
         asm_simple,
+        asm_full,
 
         negate,
         negate_wrap,
@@ -387,6 +391,9 @@ pub const Node = extern union {
                 .@"if" => Payload.If,
                 .@"while" => Payload.While,
                 .@"switch", .array_init, .switch_prong => Payload.Switch,
+                .while_true_labeled => Payload.WhileTrueLabeled,
+                .continue_label => Payload.BreakLabel,
+                .asm_full => Payload.AsmFull,
                 .break_val => Payload.BreakVal,
                 .break_label => Payload.BreakLabel,
                 .call => Payload.Call,
@@ -486,7 +493,7 @@ pub const Node = extern union {
             },
             .@"return", .return_void => true,
             .@"break", .break_label => true,
-            .@"continue" => true,
+            .@"continue", .continue_label => true,
             .@"unreachable" => true,
             else => false,
         };
@@ -578,6 +585,38 @@ pub const Payload = struct {
         base: Payload,
         data: struct {
             label: []const u8,
+        },
+    };
+
+    pub const WhileTrueLabeled = struct {
+        base: Payload,
+        data: struct {
+            label: []const u8,
+            body: Node,
+        },
+    };
+
+    pub const AsmOutput = struct {
+        asm_symbolic_name: []const u8,
+        constraint: []const u8,
+        variable_name: ?[]const u8 = null,
+        return_type: ?Node = null,
+    };
+
+    pub const AsmInput = struct {
+        asm_symbolic_name: []const u8,
+        constraint: []const u8,
+        expr: Node,
+    };
+
+    pub const AsmFull = struct {
+        base: Payload,
+        data: struct {
+            is_volatile: bool,
+            asm_str: Node,
+            outputs: []const AsmOutput,
+            inputs: []const AsmInput,
+            clobbers: []const []const u8,
         },
     };
 
@@ -1084,6 +1123,20 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 .none, .none,
             } },
         }),
+        .continue_label => {
+            const payload = node.castTag(.continue_label).?.data;
+            const tok = try c.addToken(.keyword_continue, "continue");
+            _ = try c.addToken(.colon, ":");
+            const label = try c.addIdentifier(payload.label);
+            return c.addNode(.{
+                .tag = .@"continue",
+                .main_token = tok,
+                .data = .{ .opt_token_and_opt_node = .{
+                    .fromToken(label),
+                    .none,
+                } },
+            });
+        },
         .return_void => return c.addNode(.{
             .tag = .@"return",
             .main_token = try c.addToken(.keyword_return, "return"),
@@ -1166,6 +1219,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 } },
             });
         },
+        .asm_full => return renderAsmFull(c, node),
         .type => {
             const payload = node.castTag(.type).?.data;
             return c.addNode(.{
@@ -1815,6 +1869,28 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 } },
             });
         },
+        .while_true_labeled => {
+            const payload = node.castTag(.while_true_labeled).?.data;
+            _ = try c.addIdentifier(payload.label);
+            _ = try c.addToken(.colon, ":");
+            const while_tok = try c.addToken(.keyword_while, "while");
+            _ = try c.addToken(.l_paren, "(");
+            const cond = try c.addNode(.{
+                .tag = .identifier,
+                .main_token = try c.addToken(.identifier, "true"),
+                .data = undefined,
+            });
+            _ = try c.addToken(.r_paren, ")");
+            const body = try renderNode(c, payload.body);
+
+            return c.addNode(.{
+                .tag = .while_simple,
+                .main_token = while_tok,
+                .data = .{ .node_and_node = .{
+                    cond, body,
+                } },
+            });
+        },
         .@"if" => {
             const payload = node.castTag(.@"if").?.data;
             const if_tok = try c.addToken(.keyword_if, "if");
@@ -2430,6 +2506,10 @@ fn addSemicolonIfNeeded(c: *Context, node: Node) !void {
             const payload = node.castTag(.while_true).?.data;
             return addSemicolonIfNotBlock(c, payload);
         },
+        .while_true_labeled => {
+            const payload = node.castTag(.while_true_labeled).?.data;
+            return addSemicolonIfNotBlock(c, payload.body);
+        },
         .@"while" => {
             const payload = node.castTag(.@"while").?.data;
             return addSemicolonIfNotBlock(c, payload.body);
@@ -2577,6 +2657,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .container_init_dot,
         .block,
         .address_of,
+        .asm_full,
         => return c.addNode(.{
             .tag = .grouped_expression,
             .main_token = try c.addToken(.l_paren, "("),
@@ -2602,11 +2683,13 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .pub_inline_fn,
         .discard,
         .@"continue",
+        .continue_label,
         .@"return",
         .@"comptime",
         .@"defer",
         .asm_simple,
         .while_true,
+        .while_true_labeled,
         .if_not_break,
         .switch_else,
         .add_assign,
@@ -3118,4 +3201,253 @@ fn renderParams(c: *Context, params: []Payload.Param, is_var_args: bool) !std.Ar
     _ = try c.addToken(.r_paren, ")");
 
     return rendered;
+}
+
+fn renderAsmClobbers(c: *Context, clobbers: []const []const u8) !NodeIndex {
+    const inits = try c.gpa.alloc(Payload.ContainerInitDot.Initializer, clobbers.len);
+    defer c.gpa.free(inits);
+    for (clobbers, 0..) |clobber, i| {
+        inits[i] = .{
+            .name = clobber,
+            .value = Node.Tag.true_literal.init(),
+        };
+    }
+    var pl: Payload.ContainerInitDot = .{
+        .base = .{ .tag = .container_init_dot },
+        .data = inits,
+    };
+    return renderNode(c, .{ .ptr_otherwise = &pl.base });
+}
+
+fn renderAsmFull(c: *Context, node: Node) !NodeIndex {
+    const payload = node.castTag(.asm_full).?.data;
+    const asm_token = try c.addToken(.keyword_asm, "asm");
+    if (payload.is_volatile) _ = try c.addToken(.keyword_volatile, "volatile");
+    _ = try c.addToken(.l_paren, "(");
+    const template_node = try renderNode(c, payload.asm_str);
+
+    if (payload.outputs.len == 0 and payload.inputs.len == 0 and payload.clobbers.len == 0) {
+        const rparen = try c.addToken(.r_paren, ")");
+        return c.addNode(.{
+            .tag = .asm_simple,
+            .main_token = asm_token,
+            .data = .{ .node_and_token = .{
+                template_node,
+                rparen,
+            } },
+        });
+    }
+
+    if (payload.outputs.len == 0 and payload.inputs.len == 0) {
+        _ = try c.addToken(.colon, ":");
+        _ = try c.addToken(.colon, ":");
+        _ = try c.addToken(.colon, ":");
+        const clobbers_node = try renderAsmClobbers(c, payload.clobbers);
+        const rparen = try c.addToken(.r_paren, ")");
+        const items_span = try c.listToSpan(&.{});
+        return c.addNode(.{
+            .tag = .@"asm",
+            .main_token = asm_token,
+            .data = .{ .node_and_extra = .{
+                template_node,
+                try c.addExtra(std.zig.Ast.Node.Asm{
+                    .items_start = items_span.start,
+                    .items_end = items_span.end,
+                    .clobbers = clobbers_node.toOptional(),
+                    .rparen = rparen,
+                }),
+            } },
+        });
+    }
+
+    var items: std.ArrayList(NodeIndex) = .empty;
+    defer items.deinit(c.gpa);
+    try items.ensureUnusedCapacity(c.gpa, payload.outputs.len + payload.inputs.len);
+
+    // Colon 1: outputs section
+    _ = try c.addToken(.colon, ":");
+    for (payload.outputs, 0..) |out, idx| {
+        if (idx != 0) _ = try c.addToken(.comma, ",");
+        _ = try c.addToken(.l_bracket, "[");
+        const sym_tok = try c.addIdentifier(out.asm_symbolic_name);
+        _ = try c.addToken(.r_bracket, "]");
+        _ = try c.addTokenFmt(.string_literal, "\"{f}\"", .{std.zig.fmtString(out.constraint)});
+        _ = try c.addToken(.l_paren, "(");
+        if (out.return_type) |ret_ty| {
+            _ = try c.addToken(.arrow, "->");
+            const ty_idx = try renderNode(c, ret_ty);
+            const out_rparen = try c.addToken(.r_paren, ")");
+            items.appendAssumeCapacity(try c.addNode(.{
+                .tag = .asm_output,
+                .main_token = sym_tok,
+                .data = .{ .opt_node_and_token = .{
+                    ty_idx.toOptional(),
+                    out_rparen,
+                } },
+            }));
+        } else {
+            _ = try c.addIdentifier(out.variable_name.?);
+            const out_rparen = try c.addToken(.r_paren, ")");
+            items.appendAssumeCapacity(try c.addNode(.{
+                .tag = .asm_output,
+                .main_token = sym_tok,
+                .data = .{ .opt_node_and_token = .{
+                    .none,
+                    out_rparen,
+                } },
+            }));
+        }
+    }
+
+    // Colon 2: inputs section (present whenever inputs or clobbers exist)
+    if (payload.inputs.len > 0 or payload.clobbers.len > 0) {
+        _ = try c.addToken(.colon, ":");
+        for (payload.inputs, 0..) |inp, idx| {
+            if (idx != 0) _ = try c.addToken(.comma, ",");
+            _ = try c.addToken(.l_bracket, "[");
+            const sym_tok = try c.addIdentifier(inp.asm_symbolic_name);
+            _ = try c.addToken(.r_bracket, "]");
+            _ = try c.addTokenFmt(.string_literal, "\"{f}\"", .{std.zig.fmtString(inp.constraint)});
+            _ = try c.addToken(.l_paren, "(");
+            const expr_idx = try renderNode(c, inp.expr);
+            const inp_rparen = try c.addToken(.r_paren, ")");
+            items.appendAssumeCapacity(try c.addNode(.{
+                .tag = .asm_input,
+                .main_token = sym_tok,
+                .data = .{ .node_and_token = .{
+                    expr_idx,
+                    inp_rparen,
+                } },
+            }));
+        }
+    }
+
+    // Colon 3: clobbers section
+    const clobbers_opt: std.zig.Ast.Node.OptionalIndex = if (payload.clobbers.len > 0) blk: {
+        _ = try c.addToken(.colon, ":");
+        break :blk (try renderAsmClobbers(c, payload.clobbers)).toOptional();
+    } else .none;
+
+    const rparen = try c.addToken(.r_paren, ")");
+    const items_span = try c.listToSpan(items.items);
+    return c.addNode(.{
+        .tag = .@"asm",
+        .main_token = asm_token,
+        .data = .{ .node_and_extra = .{
+            template_node,
+            try c.addExtra(std.zig.Ast.Node.Asm{
+                .items_start = items_span.start,
+                .items_end = items_span.end,
+                .clobbers = clobbers_opt,
+                .rparen = rparen,
+            }),
+        } },
+    });
+}
+
+test "asm_full and labeled loop rendering" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const str_nop = try Node.Tag.string_literal.create(arena, "\"nop\"");
+    const ident_y = try Node.Tag.identifier.create(arena, "y");
+    const ident_z = try Node.Tag.identifier.create(arena, "z");
+
+    const asm_1 = try Node.Tag.asm_full.create(arena, .{
+        .is_volatile = true,
+        .asm_str = str_nop,
+        .outputs = &.{},
+        .inputs = &.{},
+        .clobbers = &.{},
+    });
+    const asm_2 = try Node.Tag.asm_full.create(arena, .{
+        .is_volatile = true,
+        .asm_str = str_nop,
+        .outputs = &.{},
+        .inputs = &.{},
+        .clobbers = &.{"memory"},
+    });
+    const asm_3 = try Node.Tag.asm_full.create(arena, .{
+        .is_volatile = false,
+        .asm_str = str_nop,
+        .outputs = &.{.{ .asm_symbolic_name = "out", .constraint = "=r", .variable_name = "x" }},
+        .inputs = &.{},
+        .clobbers = &.{},
+    });
+    const asm_4 = try Node.Tag.asm_full.create(arena, .{
+        .is_volatile = true,
+        .asm_str = str_nop,
+        .outputs = &.{},
+        .inputs = &.{.{ .asm_symbolic_name = "in0", .constraint = "r", .expr = ident_y }},
+        .clobbers = &.{},
+    });
+    const asm_5 = try Node.Tag.asm_full.create(arena, .{
+        .is_volatile = true,
+        .asm_str = str_nop,
+        .outputs = &.{
+            .{ .asm_symbolic_name = "o0", .constraint = "=r", .variable_name = "x" },
+            .{ .asm_symbolic_name = "o1", .constraint = "=r", .variable_name = "y" },
+        },
+        .inputs = &.{
+            .{ .asm_symbolic_name = "i0", .constraint = "r", .expr = ident_y },
+            .{ .asm_symbolic_name = "i1", .constraint = "r", .expr = ident_z },
+        },
+        .clobbers = &.{ "memory", "cc" },
+    });
+
+    const cont_lbl = try Node.Tag.continue_label.create(arena, .{ .label = "loop0" });
+    const body_stmts = try arena.dupe(Node, &.{ asm_1, asm_2, asm_3, asm_4, asm_5, cont_lbl });
+    const inner_blk = try Node.Tag.block.create(arena, .{ .label = null, .stmts = body_stmts });
+    const loop_node = try Node.Tag.while_true_labeled.create(arena, .{ .label = "loop0", .body = inner_blk });
+
+    const u32_ty = try Node.Tag.type.create(arena, "u32");
+    const var_x = try Node.Tag.var_decl.create(arena, .{
+        .is_pub = false,
+        .is_const = false,
+        .is_extern = false,
+        .is_export = false,
+        .is_threadlocal = false,
+        .alignment = null,
+        .linksection_string = null,
+        .name = "x",
+        .type = u32_ty,
+        .init = Node.Tag.zero_literal.init(),
+    });
+    const fn_stmts = try arena.dupe(Node, &.{ var_x, loop_node });
+    const fn_body = try Node.Tag.block.create(arena, .{ .label = null, .stmts = fn_stmts });
+    const fn_params = try arena.dupe(Payload.Param, &.{
+        .{ .is_noalias = false, .name = "y", .type = u32_ty },
+        .{ .is_noalias = false, .name = "z", .type = u32_ty },
+    });
+    const fn_node = try Node.Tag.func.create(arena, .{
+        .is_pub = true,
+        .is_extern = false,
+        .is_export = false,
+        .is_inline = false,
+        .is_var_args = false,
+        .name = "testAsmRender",
+        .linksection_string = null,
+        .explicit_callconv = null,
+        .params = fn_params,
+        .return_type = Node.Tag.void_type.init(),
+        .body = fn_body,
+        .alignment = null,
+    });
+
+    var zig_ast = try render(gpa, &.{fn_node});
+    defer {
+        gpa.free(zig_ast.source);
+        zig_ast.deinit(gpa);
+    }
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try zig_ast.render(gpa, &out.writer, .{});
+    const rendered = try gpa.dupeZ(u8, out.written());
+    defer gpa.free(rendered);
+
+    var parsed = try std.zig.Ast.parse(gpa, rendered, .zig);
+    defer parsed.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), parsed.errors.len);
 }

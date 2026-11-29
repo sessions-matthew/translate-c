@@ -28,8 +28,19 @@ i: usize = 0,
 /// If an object macro references a global var it needs to be converted into
 /// an inline function.
 refs_var_decl: bool = false,
+/// When true, errors record `last_fail_msg` instead of emitting `@compileError`
+/// so Pass 2 fallback preprocessing can retry cleanly.
+suppress_fail_decl: bool = false,
+last_fail_msg: ?[]const u8 = null,
+/// Bitmask of parameters mutated directly in function-like macro bodies (promoted to pointers).
+mut_param_mask: u64 = 0,
+/// Current expression evaluation context (`false` at statement level / `(void)expr`).
+value_used: bool = true,
+/// Active `do { ... } while (0)` break target label and usage flag.
+do_while_break_label: ?[]const u8 = null,
+do_while_used_break: bool = false,
 
-fn peek(mt: *MacroTranslator) CToken.Id {
+fn peek(mt: *const MacroTranslator) CToken.Id {
     if (mt.i >= mt.tokens.len) return .eof;
     return mt.tokens[mt.i].id;
 }
@@ -55,7 +66,234 @@ fn expect(mt: *MacroTranslator, expected_id: CToken.Id) ParseError!void {
 }
 
 fn fail(mt: *MacroTranslator, comptime fmt: []const u8, args: anytype) !void {
+    if (mt.suppress_fail_decl) {
+        if (mt.last_fail_msg == null) {
+            mt.last_fail_msg = try std.fmt.allocPrint(mt.t.arena, fmt, args);
+        }
+        return;
+    }
     return mt.t.failDeclExtra(&mt.t.global_scope.base, mt.macro.loc, mt.name, fmt, args);
+}
+
+fn isConstKw(id: CToken.Id) bool {
+    return switch (id) {
+        .keyword_const, .keyword_const1, .keyword_const2 => true,
+        else => false,
+    };
+}
+
+fn isVolatileKw(id: CToken.Id) bool {
+    return switch (id) {
+        .keyword_volatile, .keyword_volatile1, .keyword_volatile2 => true,
+        else => false,
+    };
+}
+
+fn isRestrictKw(id: CToken.Id) bool {
+    return switch (id) {
+        .keyword_restrict, .keyword_restrict1, .keyword_restrict2 => true,
+        else => false,
+    };
+}
+
+fn isAsmKw(id: CToken.Id) bool {
+    return switch (id) {
+        .keyword_asm, .keyword_asm1, .keyword_asm2 => true,
+        else => false,
+    };
+}
+
+fn assignOpTag(id: CToken.Id) ?ZigTag {
+    return switch (id) {
+        .equal => .assign,
+        .plus_equal => .add_assign,
+        .minus_equal => .sub_assign,
+        .asterisk_equal => .mul_assign,
+        .slash_equal => .div_assign,
+        .percent_equal => .mod_assign,
+        .pipe_equal => .bit_or_assign,
+        .ampersand_equal => .bit_and_assign,
+        .caret_equal => .bit_xor_assign,
+        .angle_bracket_angle_bracket_left_equal => .shl_assign,
+        .angle_bracket_angle_bracket_right_equal => .shr_assign,
+        else => null,
+    };
+}
+
+fn isVoidMacroNode(node: ZigNode) bool {
+    return switch (node.tag()) {
+        .empty_block,
+        .discard,
+        .assign,
+        .add_assign,
+        .sub_assign,
+        .mul_assign,
+        .div_assign,
+        .mod_assign,
+        .bit_or_assign,
+        .bit_and_assign,
+        .bit_xor_assign,
+        .shl_assign,
+        .shr_assign,
+        .asm_simple,
+        .asm_full,
+        .return_void,
+        .@"return",
+        .break_label,
+        .continue_label,
+        => true,
+        .block => blk: {
+            const stmts = node.castTag(.block).?.data.stmts;
+            if (stmts.len == 0) break :blk true;
+            break :blk stmts[stmts.len - 1].tag() != .break_val;
+        },
+        .block_single => isVoidMacroNode(node.castTag(.block_single).?.data),
+        else => false,
+    };
+}
+
+fn blockHasVarDecl(block_node: *ast.Payload.Block) bool {
+    for (block_node.data.stmts) |s| {
+        if (s.tag() == .var_decl or s.tag() == .var_simple) return true;
+    }
+    return false;
+}
+
+fn unwrapSingleMacroParam(tokens: []const CToken, start: usize, end: usize) ?u32 {
+    var l = start;
+    var r = end;
+    while (l < r) {
+        while (l + 1 < r and tokens[l].id == .l_paren and tokens[r - 1].id == .r_paren) {
+            // Ensure outer parens match each other.
+            var depth: usize = 0;
+            var matched = true;
+            for (l..r - 1) |k| {
+                if (tokens[k].id == .l_paren) depth += 1 else if (tokens[k].id == .r_paren) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if (!matched) break;
+            l += 1;
+            r -= 1;
+        }
+        if (r >= l + 2 and tokens[r - 2].id == .period and
+            (tokens[r - 1].id == .identifier or tokens[r - 1].id == .extended_identifier))
+        {
+            r -= 2;
+            continue;
+        }
+        break;
+    }
+    if (l + 1 == r and (tokens[l].id == .macro_param or tokens[l].id == .macro_param_no_expand)) {
+        return tokens[l].end;
+    }
+    return null;
+}
+
+fn computeMutatedParamMask(mt: *const MacroTranslator) u64 {
+    if (mt.macro.params.len == 0 or mt.macro.params.len > 64) return 0;
+    var mask: u64 = 0;
+    const toks = mt.tokens;
+
+    for (toks, 0..) |tok, idx| {
+        if (tok.id == .macro_param or tok.id == .macro_param_no_expand) {
+            if (idx > 0 and (toks[idx - 1].id == .period or toks[idx - 1].id == .arrow)) continue;
+            var l = idx;
+            var r = idx + 1;
+            while (true) {
+                while (l > 0 and r < toks.len and toks[l - 1].id == .l_paren and toks[r].id == .r_paren) {
+                    l -= 1;
+                    r += 1;
+                }
+                if (r + 1 < toks.len and toks[r].id == .period) {
+                    r += 2;
+                    continue;
+                }
+                break;
+            }
+            if (l > 0 and toks[l - 1].id == .asterisk) continue;
+            if (r < toks.len and (toks[r].id == .arrow or toks[r].id == .l_bracket)) continue;
+
+            const prev_inc = l > 0 and (toks[l - 1].id == .plus_plus or toks[l - 1].id == .minus_minus);
+            const next_mut = r < toks.len and (toks[r].id == .plus_plus or toks[r].id == .minus_minus or assignOpTag(toks[r].id) != null);
+            if (prev_inc or next_mut) {
+                if (tok.end < 64) mask |= (@as(u64, 1) << @intCast(tok.end));
+            }
+        } else if (isAsmKw(tok.id)) {
+            var k = idx + 1;
+            while (k < toks.len and (isVolatileKw(toks[k].id) or toks[k].id == .keyword_inline or toks[k].id == .keyword_goto)) : (k += 1) {}
+            if (k >= toks.len or toks[k].id != .l_paren) continue;
+            k += 1;
+            while (k < toks.len and toks[k].id == .string_literal) : (k += 1) {}
+            if (k >= toks.len or toks[k].id != .colon) continue;
+            k += 1;
+            var bracket_depth: usize = 0;
+            while (k < toks.len) {
+                const tid = toks[k].id;
+                if (bracket_depth == 0 and (tid == .colon or tid == .colon_colon or tid == .r_paren or tid == .eof)) break;
+                switch (tid) {
+                    .l_bracket => bracket_depth += 1,
+                    .r_bracket => bracket_depth -|= 1,
+                    .l_paren => if (bracket_depth == 0) {
+                        var end_k = k + 1;
+                        var pdepth: usize = 1;
+                        while (end_k < toks.len and pdepth > 0) : (end_k += 1) {
+                            if (toks[end_k].id == .l_paren) pdepth += 1 else if (toks[end_k].id == .r_paren) pdepth -= 1;
+                        }
+                        if (pdepth == 0) {
+                            if (unwrapSingleMacroParam(toks, k + 1, end_k - 1)) |p_idx| {
+                                if (p_idx < 64) mask |= (@as(u64, 1) << @intCast(p_idx));
+                            }
+                            k = end_k;
+                            continue;
+                        }
+                    },
+                    else => {},
+                }
+                k += 1;
+            }
+        } else if ((tok.id == .identifier or tok.id == .extended_identifier) and
+            idx + 1 < toks.len and toks[idx + 1].id == .l_paren)
+        {
+            const callee_name = mt.source[tok.start..tok.end];
+            const callee_mask = mt.t.ptr_promoted_macros.get(callee_name) orelse continue;
+            var k = idx + 2;
+            var depth: usize = 1;
+            var arg_idx: u64 = 0;
+            var arg_start = k;
+            while (k < toks.len and depth > 0) : (k += 1) {
+                switch (toks[k].id) {
+                    .l_paren => depth += 1,
+                    .r_paren => {
+                        depth -= 1;
+                        if (depth == 0) {
+                            if (arg_idx < 64 and (callee_mask & (@as(u64, 1) << @intCast(arg_idx))) != 0) {
+                                if (unwrapSingleMacroParam(toks, arg_start, k)) |p_idx| {
+                                    if (p_idx < 64) mask |= (@as(u64, 1) << @intCast(p_idx));
+                                }
+                            }
+                            break;
+                        }
+                    },
+                    .comma => if (depth == 1) {
+                        if (arg_idx < 64 and (callee_mask & (@as(u64, 1) << @intCast(arg_idx))) != 0) {
+                            if (unwrapSingleMacroParam(toks, arg_start, k)) |p_idx| {
+                                if (p_idx < 64) mask |= (@as(u64, 1) << @intCast(p_idx));
+                            }
+                        }
+                        arg_idx += 1;
+                        arg_start = k + 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+    return mask;
 }
 
 fn tokSlice(mt: *const MacroTranslator) []const u8 {
@@ -63,7 +301,27 @@ fn tokSlice(mt: *const MacroTranslator) []const u8 {
     return mt.source[tok.start..tok.end];
 }
 
+fn startsAsmInvocation(mt: *const MacroTranslator) bool {
+    if (!isAsmKw(mt.peek())) return false;
+    var k = mt.i + 1;
+    while (k < mt.tokens.len) : (k += 1) {
+        const id = mt.tokens[k].id;
+        if (isVolatileKw(id) or id == .keyword_inline or id == .keyword_goto) continue;
+        return id == .l_paren;
+    }
+    return false;
+}
+
+fn startsMacroStmt(mt: *const MacroTranslator) bool {
+    return switch (mt.peek()) {
+        .keyword_do, .l_brace, .keyword_if, .keyword_while, .keyword_return, .semicolon => true,
+        else => mt.startsAsmInvocation(),
+    };
+}
+
 pub fn transFnMacro(mt: *MacroTranslator) ParseError!void {
+    mt.mut_param_mask = mt.computeMutatedParamMask();
+
     var block_scope = try Scope.Block.init(mt.t, &mt.t.global_scope.base, false);
     defer block_scope.deinit();
     const scope = &block_scope.base;
@@ -93,15 +351,81 @@ pub fn transFnMacro(mt: *MacroTranslator) ParseError!void {
         return;
     }
 
-    const expr = try mt.parseCExpr(scope);
+    if (mt.startsMacroStmt()) {
+        while (mt.peek() != .eof) {
+            try mt.parseCMacroStmt(&block_scope);
+        }
+        const fn_decl = try ZigTag.pub_inline_fn.create(mt.t.arena, .{
+            .name = mt.name,
+            .params = fn_params,
+            .return_type = ZigTag.void_type.init(),
+            .body = try block_scope.complete(),
+        });
+        try mt.t.addTopLevelDecl(mt.name, fn_decl);
+        if (mt.mut_param_mask != 0) try mt.t.ptr_promoted_macros.put(mt.t.gpa, mt.name, mt.mut_param_mask);
+        return;
+    }
+
+    const save_i = mt.i;
+    const expr = try mt.parseCExprMode(scope, false);
+    if (mt.peek() == .semicolon) {
+        mt.i = save_i;
+        while (mt.peek() != .eof) {
+            try mt.parseCMacroStmt(&block_scope);
+        }
+        const fn_decl = try ZigTag.pub_inline_fn.create(mt.t.arena, .{
+            .name = mt.name,
+            .params = fn_params,
+            .return_type = ZigTag.void_type.init(),
+            .body = try block_scope.complete(),
+        });
+        try mt.t.addTopLevelDecl(mt.name, fn_decl);
+        if (mt.mut_param_mask != 0) try mt.t.ptr_promoted_macros.put(mt.t.gpa, mt.name, mt.mut_param_mask);
+        return;
+    }
     const last = mt.peek();
-    if (last != .eof)
-        return mt.fail("unable to translate C expr: unexpected token '{s}'", .{last.symbol()});
+    if (last != .eof) {
+        try mt.fail("unable to translate C expr: unexpected token '{s}'", .{last.symbol()});
+        return error.ParseError;
+    }
+
+    if (isVoidMacroNode(expr)) {
+        try block_scope.statements.append(mt.t.gpa, expr);
+        const fn_decl = try ZigTag.pub_inline_fn.create(mt.t.arena, .{
+            .name = mt.name,
+            .params = fn_params,
+            .return_type = ZigTag.void_type.init(),
+            .body = try block_scope.complete(),
+        });
+        try mt.t.addTopLevelDecl(mt.name, fn_decl);
+        if (mt.mut_param_mask != 0) try mt.t.ptr_promoted_macros.put(mt.t.gpa, mt.name, mt.mut_param_mask);
+        return;
+    }
+
+    // Unwrap outer expression-valued assignment block `((REG) |= (BIT))` into a void statement macro
+    // so Zig callers can invoke `SET_BIT(&reg, mask);` without unused-value errors.
+    if (expr.castTag(.block)) |blk_node| {
+        const blk_stmts = blk_node.data.stmts;
+        if (blk_stmts.len == 2 and blk_stmts[1].tag() == .break_val and isVoidMacroNode(blk_stmts[0])) {
+            try block_scope.statements.append(mt.t.gpa, blk_stmts[0]);
+            const fn_decl = try ZigTag.pub_inline_fn.create(mt.t.arena, .{
+                .name = mt.name,
+                .params = fn_params,
+                .return_type = ZigTag.void_type.init(),
+                .body = try block_scope.complete(),
+            });
+            try mt.t.addTopLevelDecl(mt.name, fn_decl);
+            if (mt.mut_param_mask != 0) try mt.t.ptr_promoted_macros.put(mt.t.gpa, mt.name, mt.mut_param_mask);
+            return;
+        }
+    }
 
     const typeof_arg = if (expr.castTag(.block)) |some| blk: {
+        if (blockHasVarDecl(some)) break :blk expr;
         const stmts = some.data.stmts;
+        if (stmts.len == 0) break :blk expr;
         const blk_last = stmts[stmts.len - 1];
-        const br = blk_last.castTag(.break_val).?;
+        const br = blk_last.castTag(.break_val) orelse break :blk expr;
         break :blk br.data.val;
     } else expr;
 
@@ -126,6 +450,7 @@ pub fn transFnMacro(mt: *MacroTranslator) ParseError!void {
         .body = try block_scope.complete(),
     });
     try mt.t.addTopLevelDecl(mt.name, fn_decl);
+    if (mt.mut_param_mask != 0) try mt.t.ptr_promoted_macros.put(mt.t.gpa, mt.name, mt.mut_param_mask);
 }
 
 pub fn transMacro(mt: *MacroTranslator) ParseError!void {
@@ -152,10 +477,28 @@ pub fn transMacro(mt: *MacroTranslator) ParseError!void {
         break;
     }
 
+    if (mt.startsMacroStmt()) {
+        var block_scope = try Scope.Block.init(mt.t, scope, false);
+        defer block_scope.deinit();
+        while (mt.peek() != .eof) {
+            try mt.parseCMacroStmt(&block_scope);
+        }
+        const fn_decl = try ZigTag.pub_inline_fn.create(mt.t.arena, .{
+            .name = mt.name,
+            .params = &.{},
+            .return_type = ZigTag.void_type.init(),
+            .body = try block_scope.complete(),
+        });
+        try mt.t.addTopLevelDecl(mt.name, fn_decl);
+        return;
+    }
+
     const init_node = try mt.parseCExpr(scope);
     const last = mt.peek();
-    if (last != .eof)
-        return mt.fail("unable to translate C expr: unexpected token '{s}'", .{last.symbol()});
+    if (last != .eof) {
+        try mt.fail("unable to translate C expr: unexpected token '{s}'", .{last.symbol()});
+        return error.ParseError;
+    }
 
     const node = node: {
         const var_decl = try ZigTag.pub_var_simple.create(mt.t.arena, .{ .name = mt.name, .init = init_node });
@@ -235,22 +578,34 @@ fn createMacroFn(mt: *MacroTranslator, name: []const u8, ref: ZigNode, proto_ali
 }
 
 fn parseCExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
+    return mt.parseCExprMode(scope, true);
+}
+
+fn parseCExprMode(mt: *MacroTranslator, scope: *Scope, value_used: bool) ParseError!ZigNode {
     const arena = mt.t.arena;
-    // TODO parseCAssignExpr here
     var block_scope = try Scope.Block.init(mt.t, scope, true);
     defer block_scope.deinit();
 
-    const node = try mt.parseCCondExpr(&block_scope.base);
-    if (!mt.eat(.comma)) return node;
+    const first = try mt.parseCAssignExpr(&block_scope.base, value_used);
+    if (!mt.eat(.comma)) return first;
 
-    var last = node;
+    var last = first;
     while (true) {
-        // suppress result
-        const ignore = try ZigTag.discard.create(arena, .{ .should_skip = false, .value = last });
-        try block_scope.statements.append(mt.t.gpa, ignore);
+        if (!isVoidMacroNode(last)) {
+            const ignore = try ZigTag.discard.create(arena, .{ .should_skip = false, .value = last });
+            try block_scope.statements.append(mt.t.gpa, ignore);
+        } else {
+            try block_scope.statements.append(mt.t.gpa, last);
+        }
 
-        last = try mt.parseCCondExpr(&block_scope.base);
+        last = try mt.parseCAssignExpr(&block_scope.base, value_used);
         if (!mt.eat(.comma)) break;
+    }
+
+    if (!value_used and isVoidMacroNode(last)) {
+        try block_scope.statements.append(mt.t.gpa, last);
+        block_scope.label = null;
+        return try block_scope.complete();
     }
 
     const break_node = try ZigTag.break_val.create(arena, .{
@@ -259,6 +614,50 @@ fn parseCExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
     });
     try block_scope.statements.append(mt.t.gpa, break_node);
     return try block_scope.complete();
+}
+
+fn isValidMacroLvalue(node: ZigNode) bool {
+    return switch (node.tag()) {
+        .identifier, .deref, .field_access, .array_access => true,
+        else => false,
+    };
+}
+
+fn parseCAssignExpr(mt: *MacroTranslator, scope: *Scope, value_used: bool) ParseError!ZigNode {
+    const old_vu = mt.value_used;
+    mt.value_used = true;
+    defer mt.value_used = old_vu;
+
+    const lhs = try mt.parseCCondExpr(scope);
+    const op_id = mt.peek();
+    const assign_tag = assignOpTag(op_id) orelse return lhs;
+    if (!isValidMacroLvalue(lhs)) {
+        try mt.fail("unable to translate C expr: invalid assignment target", .{});
+        return error.ParseError;
+    }
+    mt.i += 1;
+
+    const rhs = try mt.parseCAssignExpr(scope, true);
+    const arena = mt.t.arena;
+
+    const rhs_casted = if (assign_tag == .shl_assign or assign_tag == .shr_assign)
+        try ZigTag.int_cast.create(arena, rhs)
+    else blk: {
+        const typeof_lhs = try ZigTag.typeof.create(arena, lhs);
+        break :blk try mt.t.createHelperCallNode(.cast, &.{ typeof_lhs, rhs });
+    };
+
+    const assign_node = try mt.t.createBinOpNode(assign_tag, lhs, rhs_casted);
+    if (!value_used) return assign_node;
+
+    var blk = try Scope.Block.init(mt.t, scope, true);
+    defer blk.deinit();
+    try blk.statements.append(mt.t.gpa, assign_node);
+    try blk.statements.append(mt.t.gpa, try ZigTag.break_val.create(arena, .{
+        .label = blk.label,
+        .val = lhs,
+    }));
+    return try blk.complete();
 }
 
 fn parseCNumLit(mt: *MacroTranslator) ParseError!ZigNode {
@@ -636,17 +1035,25 @@ fn parseCPrimaryExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
         .pp_num => return mt.parseCNumLit(),
         .l_paren => {
             mt.i += 1;
-            const inner_node = try mt.parseCExpr(scope);
+            if (mt.eat(.l_brace)) {
+                return try mt.parseCStmtExpr(scope);
+            }
+            const inner_node = try mt.parseCExprMode(scope, mt.value_used);
 
             try mt.expect(.r_paren);
             return inner_node;
         },
         .macro_param, .macro_param_no_expand => {
-            const param = mt.macro.params[mt.tokens[mt.i].end];
+            const param_idx = mt.tokens[mt.i].end;
+            const param = mt.macro.params[param_idx];
             mt.i += 1;
 
             const mangled_name = scope.getAlias(param) orelse param;
-            return try ZigTag.identifier.create(arena, mangled_name);
+            const ident = try ZigTag.identifier.create(arena, mangled_name);
+            if (param_idx < 64 and (mt.mut_param_mask & (@as(u64, 1) << @intCast(param_idx))) != 0) {
+                return try ZigTag.deref.create(arena, ident);
+            }
+            return ident;
         },
         .identifier, .extended_identifier => {
             const slice = mt.tokSlice();
@@ -662,6 +1069,10 @@ fn parseCPrimaryExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
                     .lhs = builtin_identifier,
                     .field_name = builtin.name,
                 });
+            }
+            if (!mt.t.isKnownMacroIdent(scope, slice)) {
+                try mt.fail("unable to translate macro: undefined identifier `{s}`", .{slice});
+                return error.ParseError;
             }
 
             const identifier = try ZigTag.identifier.create(arena, mangled_name);
@@ -973,6 +1384,18 @@ fn parseCCastExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
                 // initializer list
                 return mt.parseCPostfixExpr(scope, type_name);
             }
+            const is_void_cast = if (type_name.castTag(.type)) |tn| std.mem.eql(u8, tn.data, "anyopaque") else false;
+            if (is_void_cast) {
+                const old_vu = mt.value_used;
+                mt.value_used = false;
+                defer mt.value_used = old_vu;
+                const node_to_cast = try mt.parseCCastExpr(scope);
+                if (isVoidMacroNode(node_to_cast)) return node_to_cast;
+                return try ZigTag.discard.create(mt.t.arena, .{ .should_skip = false, .value = node_to_cast });
+            }
+            const old_vu = mt.value_used;
+            mt.value_used = true;
+            defer mt.value_used = old_vu;
             const node_to_cast = try mt.parseCCastExpr(scope);
             return mt.t.createHelperCallNode(.cast, &.{ type_name, node_to_cast });
         }
@@ -983,13 +1406,38 @@ fn parseCCastExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
 
 // allow_fail is set when unsure if we are parsing a type-name
 fn parseCTypeName(mt: *MacroTranslator, scope: *Scope) ParseError!?ZigNode {
-    if (try mt.parseCSpecifierQualifierList(scope)) |node| {
-        return try mt.parseCAbstractDeclarator(node);
+    const save_i = mt.i;
+    var is_const = false;
+    var is_volatile = false;
+    while (true) {
+        const id = mt.peek();
+        if (isConstKw(id)) {
+            is_const = true;
+        } else if (isVolatileKw(id)) {
+            is_volatile = true;
+        } else if (isRestrictKw(id)) {
+            // restrict has no pointee qualifier in Zig pointer types
+        } else break;
+        mt.i += 1;
     }
-    return null;
+
+    const base = (try mt.parseCSpecifierQualifierList(scope, &is_const, &is_volatile)) orelse {
+        mt.i = save_i;
+        return null;
+    };
+    while (true) {
+        const id = mt.peek();
+        if (isConstKw(id)) {
+            is_const = true;
+        } else if (isVolatileKw(id)) {
+            is_volatile = true;
+        } else if (isRestrictKw(id)) {} else break;
+        mt.i += 1;
+    }
+    return try mt.parseCAbstractDeclarator(base, is_const, is_volatile);
 }
 
-fn parseCSpecifierQualifierList(mt: *MacroTranslator, scope: *Scope) ParseError!?ZigNode {
+fn parseCSpecifierQualifierList(mt: *MacroTranslator, scope: *Scope, is_const: *bool, is_volatile: *bool) ParseError!?ZigNode {
     const tok = mt.peek();
     switch (tok) {
         .macro_param, .macro_param_no_expand => {
@@ -1012,7 +1460,7 @@ fn parseCSpecifierQualifierList(mt: *MacroTranslator, scope: *Scope) ParseError!
 
             if (mt.t.global_scope.blank_macros.contains(slice)) {
                 mt.i += 1;
-                return try mt.parseCSpecifierQualifierList(scope);
+                return try mt.parseCSpecifierQualifierList(scope, is_const, is_volatile);
             }
 
             if (mt.t.typedefs.contains(mangled_name)) {
@@ -1048,7 +1496,7 @@ fn parseCSpecifierQualifierList(mt: *MacroTranslator, scope: *Scope) ParseError!
         .keyword_signed,
         .keyword_unsigned,
         .keyword_complex,
-        => return try mt.parseCNumericType(),
+        => return try mt.parseCNumericType(is_const, is_volatile),
         .keyword_enum, .keyword_struct, .keyword_union => {
             const tag_name = mt.tokSlice();
             mt.i += 1;
@@ -1075,7 +1523,7 @@ fn parseCSpecifierQualifierList(mt: *MacroTranslator, scope: *Scope) ParseError!
     return null;
 }
 
-fn parseCNumericType(mt: *MacroTranslator) ParseError!ZigNode {
+fn parseCNumericType(mt: *MacroTranslator, is_const: *bool, is_volatile: *bool) ParseError!ZigNode {
     const KwCounter = struct {
         double: u8 = 0,
         long: u8 = 0,
@@ -1092,14 +1540,26 @@ fn parseCNumericType(mt: *MacroTranslator) ParseError!ZigNode {
         }
     };
 
-    // Yes, these can be in *any* order
-    // This still doesn't cover cases where for example volatile is intermixed
-
     var kw = KwCounter{};
     // prevent overflow
     var i: u8 = 0;
     while (i < math.maxInt(u8)) : (i += 1) {
-        switch (mt.peek()) {
+        const id = mt.peek();
+        if (isConstKw(id)) {
+            is_const.* = true;
+            mt.i += 1;
+            continue;
+        }
+        if (isVolatileKw(id)) {
+            is_volatile.* = true;
+            mt.i += 1;
+            continue;
+        }
+        if (isRestrictKw(id)) {
+            mt.i += 1;
+            continue;
+        }
+        switch (id) {
             .keyword_double => kw.double += 1,
             .keyword_long => kw.long += 1,
             .keyword_int => kw.int += 1,
@@ -1174,27 +1634,41 @@ fn parseCNumericType(mt: *MacroTranslator) ParseError!ZigNode {
     return error.ParseError;
 }
 
-fn parseCAbstractDeclarator(mt: *MacroTranslator, node: ZigNode) ParseError!ZigNode {
-    if (mt.eat(.asterisk)) {
-        if (node.castTag(.type)) |some| {
-            if (std.mem.eql(u8, some.data, "anyopaque")) {
-                const ptr = try ZigTag.single_pointer.create(mt.t.arena, .{
-                    .is_const = false,
-                    .is_volatile = false,
-                    .is_allowzero = false,
-                    .elem_type = node,
-                });
-                return ZigTag.optional_type.create(mt.t.arena, ptr);
-            }
+fn parseCAbstractDeclarator(mt: *MacroTranslator, node: ZigNode, init_const: bool, init_volatile: bool) ParseError!ZigNode {
+    var cur = node;
+    var ptr_const = init_const;
+    var ptr_volatile = init_volatile;
+    while (mt.eat(.asterisk)) {
+        const is_void = if (cur.castTag(.type)) |some| std.mem.eql(u8, some.data, "anyopaque") else false;
+        if (is_void) {
+            const ptr = try ZigTag.single_pointer.create(mt.t.arena, .{
+                .is_const = ptr_const,
+                .is_volatile = ptr_volatile,
+                .is_allowzero = false,
+                .elem_type = cur,
+            });
+            cur = try ZigTag.optional_type.create(mt.t.arena, ptr);
+        } else {
+            cur = try ZigTag.c_pointer.create(mt.t.arena, .{
+                .is_const = ptr_const,
+                .is_volatile = ptr_volatile,
+                .is_allowzero = false,
+                .elem_type = cur,
+            });
         }
-        return ZigTag.c_pointer.create(mt.t.arena, .{
-            .is_const = false,
-            .is_volatile = false,
-            .is_allowzero = false,
-            .elem_type = node,
-        });
+        ptr_const = false;
+        ptr_volatile = false;
+        while (true) {
+            const id = mt.peek();
+            if (isConstKw(id)) {
+                ptr_const = true;
+            } else if (isVolatileKw(id)) {
+                ptr_volatile = true;
+            } else if (isRestrictKw(id)) {} else break;
+            mt.i += 1;
+        }
     }
-    return node;
+    return cur;
 }
 
 fn parseCPostfixExpr(mt: *MacroTranslator, scope: *Scope, type_name: ?ZigNode) ParseError!ZigNode {
@@ -1287,11 +1761,21 @@ fn parseCPostfixExprInner(mt: *MacroTranslator, scope: *Scope, type_name: ?ZigNo
                     var args: std.ArrayList(ZigNode) = .empty;
                     defer args.deinit(gpa);
 
+                    const callee_promoted_mask: u64 = if (node.castTag(.identifier)) |id|
+                        (mt.t.ptr_promoted_macros.get(id.data) orelse 0)
+                    else
+                        0;
                     const func_params = if (mt.t.getFnProto(node)) |func| func.data.params else &.{};
                     var arg_idx: usize = 0;
                     while (true) : (arg_idx += 1) {
-                        var arg = try mt.parseCCondExpr(scope);
-                        if (arg_idx < func_params.len) {
+                        var arg = try mt.parseCAssignExpr(scope, true);
+                        if (arg_idx < 64 and (callee_promoted_mask & (@as(u64, 1) << @intCast(arg_idx))) != 0) {
+                            if (arg.castTag(.deref)) |deref_node| {
+                                arg = deref_node.data;
+                            } else {
+                                arg = try ZigTag.address_of.create(arena, arg);
+                            }
+                        } else if (arg_idx < func_params.len) {
                             if (func_params[arg_idx].type.castTag(.type)) |t| {
                                 if (std.mem.eql(u8, t.data, "bool")) {
                                     // If a C bool function parameter has been
@@ -1398,12 +1882,627 @@ fn parseCPostfixExprInner(mt: *MacroTranslator, scope: *Scope, type_name: ?ZigNo
                 node = try ZigTag.std_mem_zeroinit.create(arena, .{ .lhs = node, .rhs = tuple_node });
             },
             .plus_plus, .minus_minus => {
-                try mt.fail("TODO postfix inc/dec expr", .{});
-                return error.ParseError;
+                const op_id = mt.peek();
+                mt.i += 1;
+                node = try mt.buildIncDec(scope, node, op_id, false);
             },
             else => return node,
         }
     }
+}
+
+fn buildIncDec(mt: *MacroTranslator, scope: *Scope, operand: ZigNode, op_id: CToken.Id, is_pre: bool) ParseError!ZigNode {
+    if (!isValidMacroLvalue(operand)) {
+        try mt.fail("unable to translate C expr: invalid assignment target", .{});
+        return error.ParseError;
+    }
+    const arena = mt.t.arena;
+    const is_inc = op_id == .plus_plus;
+    const zig_op: ZigTag = if (is_inc) .add_assign else .sub_assign;
+    if (!mt.value_used) {
+        return mt.t.createBinOpNode(zig_op, operand, ZigTag.one_literal.init());
+    }
+    var blk = try Scope.Block.init(mt.t, scope, true);
+    defer blk.deinit();
+    const ref_name = try blk.reserveMangledName("ref");
+    try blk.statements.append(mt.t.gpa, try ZigTag.var_simple.create(arena, .{
+        .name = ref_name,
+        .init = try ZigTag.address_of.create(arena, operand),
+    }));
+    const ref_ident = try ZigTag.identifier.create(arena, ref_name);
+    const ref_deref = try ZigTag.deref.create(arena, ref_ident);
+    if (is_pre) {
+        try blk.statements.append(mt.t.gpa, try mt.t.createBinOpNode(zig_op, ref_deref, ZigTag.one_literal.init()));
+        try blk.statements.append(mt.t.gpa, try ZigTag.break_val.create(arena, .{
+            .label = blk.label,
+            .val = ref_deref,
+        }));
+    } else {
+        const tmp_name = try blk.reserveMangledName("tmp");
+        try blk.statements.append(mt.t.gpa, try ZigTag.var_simple.create(arena, .{
+            .name = tmp_name,
+            .init = ref_deref,
+        }));
+        try blk.statements.append(mt.t.gpa, try mt.t.createBinOpNode(zig_op, ref_deref, ZigTag.one_literal.init()));
+        try blk.statements.append(mt.t.gpa, try ZigTag.break_val.create(arena, .{
+            .label = blk.label,
+            .val = try ZigTag.identifier.create(arena, tmp_name),
+        }));
+    }
+    return try blk.complete();
+}
+
+fn decodeCStringLit(mt: *MacroTranslator, raw: []const u8) ParseError![]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') {
+        try mt.fail("unable to translate C expr: expected string literal", .{});
+        return error.ParseError;
+    }
+    const inner = raw[1 .. raw.len - 1];
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < inner.len) {
+        if (inner[i] != '\\' or i + 1 >= inner.len) {
+            try out.append(mt.t.arena, inner[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        switch (inner[i]) {
+            'n' => {
+                try out.append(mt.t.arena, '\n');
+                i += 1;
+            },
+            'r' => {
+                try out.append(mt.t.arena, '\r');
+                i += 1;
+            },
+            't' => {
+                try out.append(mt.t.arena, '\t');
+                i += 1;
+            },
+            '\\' => {
+                try out.append(mt.t.arena, '\\');
+                i += 1;
+            },
+            '\'' => {
+                try out.append(mt.t.arena, '\'');
+                i += 1;
+            },
+            '"' => {
+                try out.append(mt.t.arena, '"');
+                i += 1;
+            },
+            'x' => {
+                i += 1;
+                var val: u8 = 0;
+                var digits: u8 = 0;
+                while (i < inner.len and digits < 2) : (i += 1) {
+                    const d = std.fmt.charToDigit(inner[i], 16) catch break;
+                    val = val * 16 + d;
+                    digits += 1;
+                }
+                try out.append(mt.t.arena, val);
+            },
+            '0'...'7' => {
+                var val: u8 = 0;
+                var digits: u8 = 0;
+                while (i < inner.len and digits < 3 and inner[i] >= '0' and inner[i] <= '7') : (i += 1) {
+                    val = val * 8 + (inner[i] - '0');
+                    digits += 1;
+                }
+                try out.append(mt.t.arena, val);
+            },
+            else => |c| {
+                try out.append(mt.t.arena, c);
+                i += 1;
+            },
+        }
+    }
+    return out.items;
+}
+
+fn parseAsmStringConcat(mt: *MacroTranslator) ParseError![]const u8 {
+    if (mt.peek() != .string_literal) {
+        try mt.fail("unable to translate C expr: expected asm string literal instead got '{s}'", .{mt.peek().symbol()});
+        return error.ParseError;
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    while (mt.peek() == .string_literal) {
+        const piece = try mt.decodeCStringLit(mt.tokSlice());
+        try buf.appendSlice(mt.t.arena, piece);
+        mt.i += 1;
+    }
+    return buf.items;
+}
+
+fn isZeroLoopCond(mt: *MacroTranslator) bool {
+    const start_i = mt.i;
+    var parens: usize = 0;
+    while (mt.eat(.l_paren)) parens += 1;
+    const is_zero = switch (mt.peek()) {
+        .pp_num => blk: {
+            const s = mt.tokSlice();
+            mt.i += 1;
+            const digits = std.mem.trimEnd(u8, s, "uUlL");
+            const val = std.fmt.parseInt(u64, digits, 0) catch 1;
+            break :blk val == 0;
+        },
+        .keyword_false => blk: {
+            mt.i += 1;
+            break :blk true;
+        },
+        else => false,
+    };
+    if (!is_zero) {
+        mt.i = start_i;
+        return false;
+    }
+    while (parens > 0) : (parens -= 1) {
+        if (!mt.eat(.r_paren)) {
+            mt.i = start_i;
+            return false;
+        }
+    }
+    return true;
+}
+
+fn parseCMacroBlock(mt: *MacroTranslator, parent_scope: *Scope, want_value: bool) ParseError!ZigNode {
+    var block_scope = try Scope.Block.init(mt.t, parent_scope, want_value);
+    defer block_scope.deinit();
+
+    var last_val_expr: ?ZigNode = null;
+    while (mt.peek() != .r_brace and mt.peek() != .eof) {
+        if (last_val_expr) |prev| {
+            const stmt_node = if (isVoidMacroNode(prev))
+                prev
+            else
+                try ZigTag.discard.create(mt.t.arena, .{ .should_skip = false, .value = prev });
+            try block_scope.statements.append(mt.t.gpa, stmt_node);
+            last_val_expr = null;
+        }
+        if (want_value and !mt.startsMacroStmt()) {
+            const save_i = mt.i;
+            if (try mt.parseCTypeName(&block_scope.base)) |_| {
+                mt.i = save_i;
+                try mt.parseCMacroStmt(&block_scope);
+                continue;
+            }
+            mt.i = save_i;
+            const expr = try mt.parseCExprMode(&block_scope.base, true);
+            if (mt.peek() == .r_brace) {
+                last_val_expr = expr;
+                break;
+            }
+            if (mt.eat(.semicolon)) {
+                if (mt.peek() == .r_brace and !isVoidMacroNode(expr)) {
+                    last_val_expr = expr;
+                    break;
+                }
+                if (isVoidMacroNode(expr)) {
+                    try block_scope.statements.append(mt.t.gpa, expr);
+                } else {
+                    try block_scope.statements.append(mt.t.gpa, try ZigTag.discard.create(mt.t.arena, .{ .should_skip = false, .value = expr }));
+                }
+                continue;
+            }
+            mt.i = save_i;
+        }
+        try mt.parseCMacroStmt(&block_scope);
+    }
+
+    if (want_value) {
+        if (last_val_expr) |val_expr| {
+            try block_scope.statements.append(mt.t.gpa, try ZigTag.break_val.create(mt.t.arena, .{
+                .label = block_scope.label,
+                .val = val_expr,
+            }));
+            return try block_scope.complete();
+        }
+    }
+    block_scope.label = null;
+    return try block_scope.complete();
+}
+
+fn parseCStmtExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
+    const blk = try mt.parseCMacroBlock(scope, true);
+    try mt.expect(.r_brace);
+    try mt.expect(.r_paren);
+    return blk;
+}
+
+fn parseCMacroStmt(mt: *MacroTranslator, block_scope: *Scope.Block) ParseError!void {
+    const arena = mt.t.arena;
+    const gpa = mt.t.gpa;
+    const scope = &block_scope.base;
+
+    if (mt.eat(.semicolon)) return;
+
+    if (mt.eat(.l_brace)) {
+        const blk = try mt.parseCMacroBlock(scope, false);
+        try mt.expect(.r_brace);
+        if (blk.tag() != .empty_block) try block_scope.statements.append(gpa, blk);
+        return;
+    }
+
+    if (mt.eat(.keyword_do)) {
+        var do_blk = try Scope.Block.init(mt.t, scope, true);
+        defer do_blk.deinit();
+        const blk_lbl = do_blk.label.?;
+        do_blk.label = null;
+
+        const old_lbl = mt.do_while_break_label;
+        const old_used = mt.do_while_used_break;
+        mt.do_while_break_label = blk_lbl;
+        mt.do_while_used_break = false;
+        defer {
+            mt.do_while_break_label = old_lbl;
+            mt.do_while_used_break = old_used;
+        }
+
+        if (mt.eat(.l_brace)) {
+            while (mt.peek() != .r_brace and mt.peek() != .eof) {
+                try mt.parseCMacroStmt(&do_blk);
+            }
+            try mt.expect(.r_brace);
+        } else {
+            try mt.parseCMacroStmt(&do_blk);
+        }
+
+        try mt.expect(.keyword_while);
+        try mt.expect(.l_paren);
+        if (!mt.isZeroLoopCond()) {
+            try mt.fail("unable to translate C expr: expected do-while(0) terminator", .{});
+            return error.ParseError;
+        }
+        try mt.expect(.r_paren);
+        _ = mt.eat(.semicolon);
+
+        if (mt.do_while_used_break) do_blk.label = blk_lbl;
+        const do_node = try do_blk.complete();
+        if (do_node.tag() != .empty_block) try block_scope.statements.append(gpa, do_node);
+        return;
+    }
+
+    if (mt.eat(.keyword_break)) {
+        const lbl = mt.do_while_break_label orelse {
+            try mt.fail("unable to translate C expr: unexpected 'break' outside do-while(0)", .{});
+            return error.ParseError;
+        };
+        mt.do_while_used_break = true;
+        try mt.expect(.semicolon);
+        try block_scope.statements.append(gpa, try ZigTag.break_label.create(arena, .{ .label = lbl }));
+        return;
+    }
+
+    if (mt.eat(.keyword_if)) {
+        try mt.expect(.l_paren);
+        const cond = try mt.macroIntToBool(try mt.parseCExpr(scope));
+        try mt.expect(.r_paren);
+
+        var then_blk = try Scope.Block.init(mt.t, scope, false);
+        defer then_blk.deinit();
+        try mt.parseCMacroStmt(&then_blk);
+        const then_node = try then_blk.complete();
+
+        const else_node: ?ZigNode = if (mt.eat(.keyword_else)) blk: {
+            var else_blk = try Scope.Block.init(mt.t, scope, false);
+            defer else_blk.deinit();
+            try mt.parseCMacroStmt(&else_blk);
+            break :blk try else_blk.complete();
+        } else null;
+
+        try block_scope.statements.append(gpa, try ZigTag.@"if".create(arena, .{
+            .cond = cond,
+            .then = then_node,
+            .@"else" = else_node,
+        }));
+        return;
+    }
+
+    if (mt.eat(.keyword_return)) {
+        if (mt.eat(.semicolon)) {
+            try block_scope.statements.append(gpa, ZigTag.return_void.init());
+        } else {
+            const val = try mt.parseCExpr(scope);
+            try mt.expect(.semicolon);
+            try block_scope.statements.append(gpa, try ZigTag.@"return".create(arena, val));
+        }
+        return;
+    }
+
+    if (isAsmKw(mt.peek())) {
+        const asm_node = try mt.parseCAsmStmt(block_scope);
+        _ = mt.eat(.semicolon);
+        try block_scope.statements.append(gpa, asm_node);
+        return;
+    }
+
+    // Try local C variable declaration: `<Type> <ident> [= init] [, <ident> [= init]]* ;`
+    const save_i = mt.i;
+    if (try mt.parseCTypeName(scope)) |base_ty| {
+        if (mt.peek() == .identifier or mt.peek() == .extended_identifier) {
+            while (true) {
+                var ptr_ty = base_ty;
+                while (mt.eat(.asterisk)) {
+                    ptr_ty = try ZigTag.c_pointer.create(arena, .{
+                        .is_const = false,
+                        .is_volatile = false,
+                        .is_allowzero = false,
+                        .elem_type = ptr_ty,
+                    });
+                }
+                if (mt.peek() != .identifier and mt.peek() != .extended_identifier) {
+                    try mt.fail("unable to translate C expr: expected identifier instead got '{s}'", .{mt.peek().symbol()});
+                    return error.ParseError;
+                }
+                const var_name = mt.tokSlice();
+                mt.i += 1;
+                const mangled = try block_scope.makeMangledName(var_name);
+                const init_node = if (mt.eat(.equal)) blk: {
+                    const raw_init = try mt.parseCAssignExpr(scope, true);
+                    break :blk try mt.t.createHelperCallNode(.cast, &.{ ptr_ty, raw_init });
+                } else ZigTag.undefined_literal.init();
+
+                try block_scope.statements.append(gpa, try ZigTag.var_decl.create(arena, .{
+                    .is_pub = false,
+                    .is_const = false,
+                    .is_extern = false,
+                    .is_export = false,
+                    .is_threadlocal = false,
+                    .alignment = null,
+                    .linksection_string = null,
+                    .name = mangled,
+                    .type = ptr_ty,
+                    .init = init_node,
+                }));
+                try block_scope.discardVariable(mangled);
+                if (!mt.eat(.comma)) break;
+            }
+            try mt.expect(.semicolon);
+            return;
+        }
+        mt.i = save_i;
+    }
+
+    // Expression statement
+    const expr = try mt.parseCExprMode(scope, false);
+    try mt.expect(.semicolon);
+    if (isVoidMacroNode(expr)) {
+        try block_scope.statements.append(gpa, expr);
+    } else {
+        try block_scope.statements.append(gpa, try ZigTag.discard.create(arena, .{ .should_skip = false, .value = expr }));
+    }
+}
+
+fn parseCAsmStmt(mt: *MacroTranslator, block_scope: *Scope.Block) ParseError!ZigNode {
+    const arena = mt.t.arena;
+    const gpa = mt.t.gpa;
+    const scope = &block_scope.base;
+
+    mt.i += 1; // asm keyword
+    var saw_volatile = false;
+    while (true) {
+        const id = mt.peek();
+        if (isVolatileKw(id)) {
+            saw_volatile = true;
+            mt.i += 1;
+        } else if (id == .keyword_inline) {
+            mt.i += 1;
+        } else if (id == .keyword_goto) {
+            try mt.fail("TODO asm goto in macro", .{});
+            return error.ParseError;
+        } else break;
+    }
+    try mt.expect(.l_paren);
+    const raw_template = try mt.parseAsmStringConcat();
+
+    if (mt.eat(.r_paren)) {
+        const rewritten = try Translator.rewriteGccAsmTemplate(arena, raw_template, &.{}, false);
+        const quoted = try std.fmt.allocPrint(arena, "\"{f}\"", .{std.zig.fmtString(rewritten)});
+        const tpl_node = try ZigTag.string_literal.create(arena, quoted);
+        return ZigTag.asm_full.create(arena, .{
+            .is_volatile = true,
+            .asm_str = tpl_node,
+            .outputs = &.{},
+            .inputs = &.{},
+            .clobbers = &.{},
+        });
+    }
+
+    const ParsedOp = struct {
+        sym: []const u8,
+        constraint: []const u8,
+        expr: ZigNode,
+    };
+
+    var out_ops: std.ArrayList(ParsedOp) = .empty;
+    defer out_ops.deinit(gpa);
+    var in_ops: std.ArrayList(ParsedOp) = .empty;
+    defer in_ops.deinit(gpa);
+    var clobbers: std.ArrayList([]const u8) = .empty;
+    defer clobbers.deinit(gpa);
+    var op_names: std.ArrayList([]const u8) = .empty;
+    defer op_names.deinit(gpa);
+
+    var pending_colons: u8 = 0;
+    const ColonHelper = struct {
+        fn eat(m: *MacroTranslator, pending: *u8) bool {
+            if (pending.* > 0) {
+                pending.* -= 1;
+                return true;
+            }
+            if (m.eat(.colon)) return true;
+            if (m.eat(.colon_colon)) {
+                pending.* += 1;
+                return true;
+            }
+            return false;
+        }
+        fn atEnd(m: *const MacroTranslator, pending: u8) bool {
+            if (pending > 0) return true;
+            return switch (m.peek()) {
+                .colon, .colon_colon, .r_paren => true,
+                else => false,
+            };
+        }
+        fn parseOp(
+            m: *MacroTranslator,
+            sc: *Scope,
+            ops: *std.ArrayList(ParsedOp),
+            names: *std.ArrayList([]const u8),
+        ) ParseError!void {
+            while (true) {
+                const sym = if (m.eat(.l_bracket)) blk: {
+                    if (m.peek() != .identifier and m.peek() != .extended_identifier) {
+                        try m.fail("expected asm operand name", .{});
+                        return error.ParseError;
+                    }
+                    const s = m.tokSlice();
+                    m.i += 1;
+                    try m.expect(.r_bracket);
+                    break :blk s;
+                } else try std.fmt.allocPrint(m.t.arena, "__op{d}", .{names.items.len});
+                const constraint = try m.parseAsmStringConcat();
+                try m.expect(.l_paren);
+                const expr = try m.parseCExpr(sc);
+                try m.expect(.r_paren);
+                try names.append(m.t.gpa, sym);
+                try ops.append(m.t.gpa, .{ .sym = sym, .constraint = constraint, .expr = expr });
+                if (!m.eat(.comma)) break;
+            }
+        }
+    };
+
+    if (!ColonHelper.eat(mt, &pending_colons)) {
+        try mt.fail("unable to translate C expr: expected ':' instead got '{s}'", .{mt.peek().symbol()});
+        return error.ParseError;
+    }
+    // Outputs
+    if (!ColonHelper.atEnd(mt, pending_colons)) {
+        try ColonHelper.parseOp(mt, scope, &out_ops, &op_names);
+    }
+
+    // Inputs
+    if (ColonHelper.eat(mt, &pending_colons)) {
+        if (!ColonHelper.atEnd(mt, pending_colons)) {
+            try ColonHelper.parseOp(mt, scope, &in_ops, &op_names);
+        }
+        // Clobbers
+        if (ColonHelper.eat(mt, &pending_colons)) {
+            if (!ColonHelper.atEnd(mt, pending_colons)) {
+                while (true) {
+                    const raw_clob = try mt.parseAsmStringConcat();
+                    const clean_clob = mt.t.normalizeAsmClobber(raw_clob) orelse {
+                        if (!mt.eat(.comma)) break;
+                        continue;
+                    };
+                    var dup = false;
+                    for (clobbers.items) |existing| {
+                        if (std.mem.eql(u8, existing, clean_clob)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try clobbers.append(gpa, clean_clob);
+                    if (!mt.eat(.comma)) break;
+                }
+            }
+        }
+    }
+    if (pending_colons != 0) {
+        try mt.fail("unable to translate C expr: unexpected ':' in asm", .{});
+        return error.ParseError;
+    }
+    try mt.expect(.r_paren);
+
+    const rewritten = try Translator.rewriteGccAsmTemplate(arena, raw_template, op_names.items, true);
+    const quoted = try std.fmt.allocPrint(arena, "\"{f}\"", .{std.zig.fmtString(rewritten)});
+    const tpl_node = try ZigTag.string_literal.create(arena, quoted);
+
+    if (out_ops.items.len == 0) {
+        const inputs_out = try arena.alloc(ast.Payload.AsmInput, in_ops.items.len);
+        for (in_ops.items, 0..) |inp, idx| {
+            inputs_out[idx] = .{ .asm_symbolic_name = inp.sym, .constraint = inp.constraint, .expr = inp.expr };
+        }
+        return ZigTag.asm_full.create(arena, .{
+            .is_volatile = saw_volatile or in_ops.items.len > 0 or clobbers.items.len > 0,
+            .asm_str = tpl_node,
+            .outputs = &.{},
+            .inputs = inputs_out,
+            .clobbers = try arena.dupe([]const u8, clobbers.items),
+        });
+    }
+
+    var wrap_blk = try Scope.Block.init(mt.t, scope, false);
+    defer wrap_blk.deinit();
+
+    var outputs_out: std.ArrayList(ast.Payload.AsmOutput) = .empty;
+    defer outputs_out.deinit(gpa);
+    var inputs_out: std.ArrayList(ast.Payload.AsmInput) = .empty;
+    defer inputs_out.deinit(gpa);
+    var writebacks: std.ArrayList(ZigNode) = .empty;
+    defer writebacks.deinit(gpa);
+
+    for (out_ops.items, 0..) |out, idx| {
+        if (!isValidMacroLvalue(out.expr)) {
+            try mt.fail("unable to translate C expr: invalid assignment target", .{});
+            return error.ParseError;
+        }
+        const raw_c = std.mem.trim(u8, out.constraint, " \t");
+        if (raw_c.len == 0 or (raw_c[0] != '=' and raw_c[0] != '+')) {
+            try mt.fail("unsupported asm output constraint '{s}'", .{raw_c});
+            return error.ParseError;
+        }
+        const is_rw = raw_c[0] == '+';
+        const out_c = if (is_rw) try std.fmt.allocPrint(arena, "={s}", .{raw_c[1..]}) else raw_c;
+        const tmp_name = try wrap_blk.reserveMangledName("asm_out");
+        const out_ty = try ZigTag.typeof.create(arena, out.expr);
+        const init_node = if (is_rw) out.expr else ZigTag.undefined_literal.init();
+        try wrap_blk.statements.append(gpa, try ZigTag.var_decl.create(arena, .{
+            .is_pub = false,
+            .is_const = false,
+            .is_extern = false,
+            .is_export = false,
+            .is_threadlocal = false,
+            .alignment = null,
+            .linksection_string = null,
+            .name = tmp_name,
+            .type = out_ty,
+            .init = init_node,
+        }));
+        const tmp_ident = try ZigTag.identifier.create(arena, tmp_name);
+        try outputs_out.append(gpa, .{
+            .asm_symbolic_name = out.sym,
+            .constraint = out_c,
+            .variable_name = tmp_name,
+        });
+        if (is_rw) {
+            try inputs_out.append(gpa, .{
+                .asm_symbolic_name = try std.fmt.allocPrint(arena, "__tie{d}", .{idx}),
+                .constraint = try std.fmt.allocPrint(arena, "{d}", .{idx}),
+                .expr = tmp_ident,
+            });
+        }
+        try writebacks.append(gpa, try ZigTag.assign.create(arena, .{ .lhs = out.expr, .rhs = tmp_ident }));
+    }
+
+    for (in_ops.items) |inp| {
+        try inputs_out.append(gpa, .{
+            .asm_symbolic_name = inp.sym,
+            .constraint = inp.constraint,
+            .expr = inp.expr,
+        });
+    }
+
+    try wrap_blk.statements.append(gpa, try ZigTag.asm_full.create(arena, .{
+        .is_volatile = saw_volatile or out_ops.items.len > 0,
+        .asm_str = tpl_node,
+        .outputs = try arena.dupe(ast.Payload.AsmOutput, outputs_out.items),
+        .inputs = try arena.dupe(ast.Payload.AsmInput, inputs_out.items),
+        .clobbers = try arena.dupe([]const u8, clobbers.items),
+    }));
+    for (writebacks.items) |wb| try wrap_blk.statements.append(gpa, wb);
+    return try wrap_blk.complete();
 }
 
 fn parseCUnaryExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
@@ -1458,8 +2557,10 @@ fn parseCUnaryExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
             return ZigTag.alignof.create(mt.t.arena, operand);
         },
         .plus_plus, .minus_minus => {
-            try mt.fail("TODO unary inc/dec expr", .{});
-            return error.ParseError;
+            const op_id = mt.peek();
+            mt.i += 1;
+            const operand = try mt.parseCUnaryExpr(scope);
+            return mt.buildIncDec(scope, operand, op_id, true);
         },
         else => {},
     }

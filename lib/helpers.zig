@@ -408,3 +408,130 @@ pub inline fn ULL_SUFFIX(comptime n: comptime_int) @TypeOf(promoteIntLiteral(c_u
 pub fn WL_CONTAINER_OF(ptr: anytype, sample: anytype, comptime member: []const u8) @TypeOf(sample) {
     return @fieldParentPtr(member, ptr);
 }
+
+fn bitfieldByteAt(bytes_or_ptr: anytype, idx: usize) u8 {
+    return switch (@typeInfo(@TypeOf(bytes_or_ptr))) {
+        .array => bytes_or_ptr[idx],
+        .pointer => |p| switch (@typeInfo(p.child)) {
+            .array => bytes_or_ptr.*[idx],
+            else => bytes_or_ptr[idx],
+        },
+        else => @compileError("expected byte array or pointer for bitfield access"),
+    };
+}
+
+fn writeBitfieldByteAt(bytes_ptr: anytype, idx: usize, val: u8) void {
+    switch (@typeInfo(@TypeOf(bytes_ptr))) {
+        .pointer => |p| switch (@typeInfo(p.child)) {
+            .array => bytes_ptr.*[idx] = val,
+            else => bytes_ptr[idx] = val,
+        },
+        else => @compileError("expected pointer for bitfield write"),
+    }
+}
+
+pub inline fn readBitfield(
+    comptime IntType: type,
+    bytes_or_ptr: anytype,
+    comptime bit_offset: usize,
+    comptime is_big_endian: bool,
+) IntType {
+    const info = @typeInfo(IntType).int;
+    const width: usize = info.bits;
+    comptime std.debug.assert(width >= 1 and width <= 64);
+    const UnsignedW = @Int(.unsigned, width);
+
+    const start_byte: usize = bit_offset / 8;
+    const bit_in_byte: usize = bit_offset % 8;
+    const span_bytes: usize = (bit_in_byte + width + 7) / 8;
+
+    var acc: u128 = 0;
+    if (!is_big_endian) {
+        inline for (0..span_bytes) |k| {
+            acc |= @as(u128, bitfieldByteAt(bytes_or_ptr, start_byte + k)) << @intCast(k * 8);
+        }
+        const raw: UnsignedW = @truncate(acc >> @intCast(bit_in_byte));
+        return @bitCast(raw);
+    } else {
+        inline for (0..span_bytes) |k| {
+            acc = (acc << 8) | @as(u128, bitfieldByteAt(bytes_or_ptr, start_byte + k));
+        }
+        const shift: usize = span_bytes * 8 - bit_in_byte - width;
+        const raw: UnsignedW = @truncate(acc >> @intCast(shift));
+        return @bitCast(raw);
+    }
+}
+
+pub inline fn writeBitfield(
+    comptime IntType: type,
+    bytes_ptr: anytype,
+    comptime bit_offset: usize,
+    val: IntType,
+    comptime is_big_endian: bool,
+) void {
+    const info = @typeInfo(IntType).int;
+    const width: usize = info.bits;
+    comptime std.debug.assert(width >= 1 and width <= 64);
+    const UnsignedW = @Int(.unsigned, width);
+
+    const start_byte: usize = bit_offset / 8;
+    const bit_in_byte: usize = bit_offset % 8;
+    const span_bytes: usize = (bit_in_byte + width + 7) / 8;
+
+    var acc: u128 = 0;
+    if (!is_big_endian) {
+        const shift: u7 = @intCast(bit_in_byte);
+        const mask: u128 = @as(u128, std.math.maxInt(UnsignedW)) << shift;
+        const raw: u128 = @as(u128, @as(UnsignedW, @bitCast(val))) << shift;
+        inline for (0..span_bytes) |k| {
+            acc |= @as(u128, bitfieldByteAt(bytes_ptr, start_byte + k)) << @intCast(k * 8);
+        }
+        const next: u128 = (acc & ~mask) | raw;
+        inline for (0..span_bytes) |k| {
+            writeBitfieldByteAt(bytes_ptr, start_byte + k, @truncate(next >> @intCast(k * 8)));
+        }
+    } else {
+        const shift: u7 = @intCast(span_bytes * 8 - bit_in_byte - width);
+        const mask: u128 = @as(u128, std.math.maxInt(UnsignedW)) << shift;
+        const raw: u128 = @as(u128, @as(UnsignedW, @bitCast(val))) << shift;
+        inline for (0..span_bytes) |k| {
+            acc = (acc << 8) | @as(u128, bitfieldByteAt(bytes_ptr, start_byte + k));
+        }
+        const next: u128 = (acc & ~mask) | raw;
+        inline for (0..span_bytes) |k| {
+            const byte_shift: u7 = @intCast((span_bytes - 1 - k) * 8);
+            writeBitfieldByteAt(bytes_ptr, start_byte + k, @truncate(next >> byte_shift));
+        }
+    }
+}
+
+pub fn OffsetPtrType(comptime SelfType: type, comptime FieldType: type, comptime alignment: ?usize) type {
+    switch (@typeInfo(SelfType)) {
+        .pointer => |ptr| {
+            return @Pointer(.one, .{
+                .@"const" = ptr.attrs.@"const",
+                .@"volatile" = ptr.attrs.@"volatile",
+                .@"allowzero" = false,
+                .@"addrspace" = .generic,
+                .@"align" = alignment orelse @alignOf(FieldType),
+            }, FieldType, null);
+        },
+        else => @compileError("Invalid self type for field pointer accessor: " ++ @typeName(SelfType)),
+    }
+}
+
+test "readBitfield and writeBitfield roundtrip and non-interference" {
+    var buf: [8]u8 = @splat(0);
+    // Straddling unsigned 13-bit at bit 5, signed 5-bit at bit 18
+    writeBitfield(u13, &buf, 5, 0x1A5B, false);
+    writeBitfield(i5, &buf, 18, -7, false);
+    try std.testing.expectEqual(@as(u13, 0x1A5B), readBitfield(u13, buf, 5, false));
+    try std.testing.expectEqual(@as(i5, -7), readBitfield(i5, buf, 18, false));
+
+    // Big-endian check
+    var be_buf: [4]u8 = @splat(0);
+    writeBitfield(u12, &be_buf, 3, 0xABC, true);
+    writeBitfield(i4, &be_buf, 15, -3, true);
+    try std.testing.expectEqual(@as(u12, 0xABC), readBitfield(u12, be_buf, 3, true));
+    try std.testing.expectEqual(@as(i4, -3), readBitfield(i4, be_buf, 15, true));
+}
