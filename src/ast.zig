@@ -1721,8 +1721,9 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             try addSemicolonIfNeeded(c, payload);
 
             _ = try c.addToken(.r_brace, "}");
+            const semicolon = c.tokens.items(.tag)[c.tokens.len - 2] == .semicolon;
             return c.addNode(.{
-                .tag = .block_two_semicolon,
+                .tag = if (semicolon) .block_two_semicolon else .block_two,
                 .main_token = l_brace,
                 .data = .{ .opt_node_and_opt_node = .{
                     stmt.toOptional(), .none,
